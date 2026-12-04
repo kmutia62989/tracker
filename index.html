@@ -2057,7 +2057,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-05-qa-edit-1';
+const APP_VERSION = '2026-12-05-qa-edit-2';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -15454,6 +15454,8 @@ function ipsYearMonthRows(employeeId, year, daily, settings, monthlyQaMaps) {
     const qaRow = monthlyQaMaps[m].get(employeeId);
     const hasAny = dEntries.length || !!qaRow;
     if (!hasAny) { monthRows.push({ m, empty: true }); continue; }
+    // A live month with no QA score yet (e.g. the month that just started) is not scored yet - leave it out of the average.
+    if (!qaRow || qaRow.score == null) { monthRows.push({ m, empty: true, pending: true }); continue; }
 
     // Same formulas as the live tabs, scoped to this month's fetched rows
     const byDate = {};
