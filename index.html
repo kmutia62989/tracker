@@ -2057,7 +2057,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-05-ips-workdays-2';
+const APP_VERSION = '2026-12-05-qa-edit-1';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -13488,6 +13488,7 @@ async function loadIpsData() {
       ipsState.monthSettings = created || auto;
     }
   } catch (e) { console.warn('auto working days', e); }
+  await loadIpsManualScores();
 
   // Correction requests aren't fatal if the table/RLS isn't set up yet
   // (older deployments before this feature) — degrade quietly rather
@@ -14168,6 +14169,13 @@ const qaLeaderboardPeriodCache = new Map();
 // reuse a cached result. Every successful network fetch updates the
 // cache regardless of how it was called, so a bypassed read still
 // keeps the cache fresh for later cache-reading callers.
+async function loadIpsQaOverrides() {
+  try {
+    const { data, error } = await sb.from('ips_qa_overrides').select('*').limit(5000);
+    ipsState.qaOverrides = error ? [] : (data || []);
+    ipsState.qaOverridesError = error ? (error.message || 'error') : null;
+  } catch (e) { ipsState.qaOverrides = []; }
+}
 async function fetchQaLeaderboardForPeriod(periodStr, { bypassCache = false } = {}) {
   if (!bypassCache && qaLeaderboardPeriodCache.has(periodStr)) return qaLeaderboardPeriodCache.get(periodStr);
   if (!sbQaReview) return new Map();
@@ -14188,6 +14196,17 @@ async function fetchQaLeaderboardForPeriod(periodStr, { bypassCache = false } = 
       score: row.score != null ? Number(row.score) : null,
       major: row.major_count != null ? Number(row.major_count) : 0,
       minor: row.minor_count != null ? Number(row.minor_count) : 0,
+    });
+  });
+  // Kristina's hand-corrections (disputes etc.) win over the review system.
+  if (!ipsState.qaOverrides) await loadIpsQaOverrides();
+  (ipsState.qaOverrides || []).filter(o => o.period === periodStr).forEach(o => {
+    const cur = byEmployeeId.get(o.employee_id) || { score: null, major: 0, minor: 0 };
+    byEmployeeId.set(o.employee_id, {
+      score: o.score != null ? Number(o.score) : cur.score,
+      major: o.major != null ? Number(o.major) : cur.major,
+      minor: o.minor != null ? Number(o.minor) : cur.minor,
+      edited: true,
     });
   });
   if (unmatchedNames.size) {
@@ -14316,7 +14335,27 @@ function ipsErrorCorrectionPct(employeeId, dates) {
   // steps and threw every score off.
   return (1 - (errors / workingDays)) * 1;
 }
+// Manual monthly scores: months scored by hand before the app existed
+// (and any month an admin/IPS user types over). They win over live data.
+async function loadIpsManualScores() {
+  try {
+    const { data, error } = await sb.from('ips_manual_scores').select('*').limit(5000);
+    if (error) { ipsState.manualScores = []; ipsState.manualScoresError = error.message || 'error'; return; }
+    ipsState.manualScores = data || [];
+    ipsState.manualScoresError = null;
+  } catch (e) { ipsState.manualScores = []; }
+}
+function ipsManualFor(employeeId, monthIso) {
+  return (ipsState.manualScores || []).find(r => r.employee_id === employeeId && String(r.month).slice(0, 10) === monthIso) || null;
+}
+function ipsManualAsScore(man) {
+  const qa = Number(man.qa), po = Number(man.po), ec = Number(man.ec);
+  return { qa, poRatioAvg: po, ec, aoScore: qa * 0.5, apScore: po * 0.3, aqScore: ec * 0.2, total: qa * 0.5 + po * 0.3 + ec * 0.2, manual: true };
+}
+
 function ipsMonthlyScore(employeeId, dates, monthIso) {
+  const manualRow = ipsManualFor(employeeId, monthIso || ipsState.month);
+  if (manualRow) return ipsManualAsScore(manualRow);
   const qa = ipsQaFraction(employeeId) ?? 0;
   const poRatioAvg = ipsPoRatioAverage(employeeId, dates);
   const ec = ipsErrorCorrectionPct(employeeId, dates);
@@ -14766,6 +14805,7 @@ function renderIpsTables() {
   }
 
   function buildQaSection() {
+    const qaEditBar = canResolveIpsQaDisputes() ? `<div style="display:flex; justify-content:flex-end; margin:0 0 10px;"><button class="btn btn-primary btn-sm" id="ips-qa-edit">✎ Edit QA scores — ${escapeHtml(ipsMonthLabel(ipsState.month))}</button></div>` : '';
     const rows = roster.map(emp => {
       const qaFrac = ipsQaFraction(emp.id);
       const qa = qaFrac != null ? round2(qaFrac * 100) : '';
@@ -14777,20 +14817,84 @@ function renderIpsTables() {
       return `
         <tr style="border-bottom:1px solid var(--line-soft); ${rosterRowStyle(emp)}">
           <td style="padding:8px 10px; font-weight:600; white-space:nowrap;">${escapeHtml(emp.display_name)}</td>
-          <td style="padding:8px; text-align:center; font-weight:700; color:${qaColor};">${qa !== '' ? qa + '%' : '—'}</td>
+          <td style="padding:8px; text-align:center; font-weight:700; color:${qaColor};">${qa !== '' ? qa + '%' : '—'}${(ipsState.qaLeaderboard.get(emp.id) || {}).edited ? ' <span title="Edited by Kristina" style="font-size:10px; color:var(--ink-faint);">✎</span>' : ''}</td>
           <td style="padding:8px; text-align:center; color:var(--ink); font-size:13px;">${major}</td>
           <td style="padding:8px; text-align:center; color:var(--ink); font-size:13px;">${minor}</td>
         </tr>
       `;
     }).join('');
-    return `
+    return qaEditBar + `
       <table class="ips-table" style="border-collapse:collapse; width:100%; min-width:560px;">
         <thead><tr style="border-bottom:2px solid var(--line); font-size:11px; text-transform:uppercase; color:var(--ink-faint);">
           <th style="padding:6px 10px; text-align:left;">Agent</th><th style="padding:6px 10px;">QA %</th><th style="padding:6px 10px;">Major</th><th style="padding:6px 10px;">Minor</th>
         </tr></thead>
         <tbody>${rows}</tbody>
       </table>
-      <p class="faint" style="font-size:11px; margin:12px 0 0;">QA %, Major, and Minor are pulled live from the QA leaderboard in the review system — this app no longer stores or manages individual QA entries.</p>
+      <p class="faint" style="font-size:11px; margin:12px 0 0;">QA %, Major, and Minor are pulled live from the QA leaderboard in the review system. A ✎ means Kristina corrected that number by hand (for example a dispute that was closed by mistake).</p>
+    `;
+  }
+
+  function buildAnnualSection() {
+    const year = ipsState.annualYear || Number(ipsState.month.slice(0, 4));
+    ipsState.annualYear = year;
+    const cache = ipsState.annual;
+    const yearNav = `
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 0 16px;">
+        <button class="btn btn-ghost btn-sm" id="ips-annual-prev">‹</button>
+        <div style="font-family:var(--font-display); font-size:18px; font-weight:700; color:var(--teal);">${year} Annual Standing</div>
+        <button class="btn btn-ghost btn-sm" id="ips-annual-next">›</button>
+        <button class="btn btn-ghost btn-sm" id="ips-annual-refresh" title="Reload">↻ Refresh</button>
+        <div style="flex:1;"></div>
+        ${canManageIps() ? `<button class="btn btn-primary btn-sm" id="ips-annual-edit">✎ Edit past months</button>` : ''}
+      </div>`;
+    if (!cache || cache.year !== year) {
+      if (!ipsState.annualLoading) loadIpsAnnual(year);
+      return yearNav + '<div class="loading-row">Loading the year…</div>';
+    }
+    const meId = state.profile.employee_id;
+    const ranked = cache.rows.filter(r => r.avg != null).sort((a, b) => b.avg - a.avg || a.emp.display_name.localeCompare(b.emp.display_name));
+    const unranked = cache.rows.filter(r => r.avg == null);
+    const myIdx = ranked.findIndex(r => r.emp.id === meId);
+    const mine = myIdx >= 0 ? ranked[myIdx] : null;
+    const myBest = mine ? mine.months.filter(x => !x.empty).reduce((a, b) => (b.total > a.total ? b : a)) : null;
+    const meCard = mine ? `
+      <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:0 0 18px;">
+        <div class="card" style="padding:14px 16px; background:linear-gradient(135deg, var(--teal) 0%, var(--teal-soft) 100%); border:none;">
+          <div style="font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px; color:#A9B4D6;">My Standing</div>
+          <div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:#FFFFFF;">#${myIdx + 1} <span style="font-size:13px; opacity:0.7;">of ${ranked.length}</span></div>
+        </div>
+        <div class="card" style="padding:14px 16px;"><div class="faint" style="font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">Year Average</div><div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:var(--teal);">${(mine.avg * 100).toFixed(2)}%</div></div>
+        <div class="card" style="padding:14px 16px;"><div class="faint" style="font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">Best Month</div><div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:var(--green);">${MONTH_NAMES[myBest.m].slice(0, 3)} · ${(myBest.total * 100).toFixed(1)}%</div></div>
+        <div class="card" style="padding:14px 16px;"><div class="faint" style="font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">Months Counted</div><div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:var(--teal);">${mine.months.filter(x => !x.empty).length}</div></div>
+      </div>` : '';
+    const monthHead = Array.from({ length: 12 }, (_, i) => `<th style="padding:6px 6px; text-align:center; min-width:52px;">${MONTH_NAMES[i].slice(0, 3)}</th>`).join('');
+    const rowHtml = (r, idx) => {
+      const isMe = r.emp.id === meId;
+      const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : '';
+      return `
+        <tr class="ips-annual-row" data-emp-id="${r.emp.id}" style="border-bottom:1px solid var(--line-soft); cursor:pointer; ${isMe ? 'background:var(--row-highlight);' : ''}" title="Click for ${escapeHtml(r.emp.display_name)}'s monthly breakdown">
+          <td style="padding:8px 8px; text-align:center; font-weight:700; color:var(--ink-soft);">${r.avg != null ? (medal || (idx + 1)) : '—'}</td>
+          <td style="padding:8px 8px; font-weight:${isMe ? 700 : 600}; white-space:nowrap;">${escapeHtml(r.emp.display_name)}${isMe ? ' <span style="font-size:9.5px; color:var(--teal);">(you)</span>' : ''}</td>
+          ${r.months.map(x => x.empty
+            ? `<td style="padding:8px 6px; text-align:center;" class="faint">·</td>`
+            : `<td style="padding:8px 6px; text-align:center; font-size:12px;">${(x.total * 100).toFixed(1)}</td>`).join('')}
+          <td style="padding:8px 8px; text-align:center; font-weight:700; color:var(--teal);">${r.avg != null ? (r.avg * 100).toFixed(2) + '%' : '—'}</td>
+        </tr>`;
+    };
+    const manualNote = (ipsState.manualScores || []).some(x => String(x.month).startsWith(String(year)))
+      ? ' Months entered by hand from the old tracker are included.' : '';
+    return `
+      ${yearNav}
+      ${meCard}
+      <div style="overflow-x:auto;">
+        <table class="ips-table" style="border-collapse:collapse; width:100%; min-width:900px;">
+          <thead><tr style="border-bottom:2px solid var(--line); font-size:10.5px; text-transform:uppercase; color:var(--ink-faint);">
+            <th style="padding:6px 8px; width:46px;">Rank</th><th style="padding:6px 8px; text-align:left;">Agent</th>${monthHead}<th style="padding:6px 8px;">Average</th>
+          </tr></thead>
+          <tbody>${ranked.map(rowHtml).join('')}${unranked.map((r, i) => rowHtml(r, ranked.length + i)).join('')}</tbody>
+        </table>
+      </div>
+      <p class="faint" style="font-size:11px; margin:12px 0 0;">Each month shows the Total Monthly Score (QA×50% + PO×30% + EC×20%). Average = the months that have a score so far; the standing updates as new months are scored.${manualNote} Click a row for that person's monthly QA, PO and EC.</p>
     `;
   }
 
@@ -14886,7 +14990,7 @@ function renderIpsTables() {
       <div style="display:flex; flex-direction:column; gap:8px;">
         ${listRows || (scored.length ? '' : '<p class="muted">No scores yet for this month.</p>')}
       </div>
-      <p class="faint" style="font-size:11px; margin:12px 0 0;">Total Monthly Score = QA×50% + PO×30% + EC×20%. Click anyone for their full-year view.${prevRanks ? ' ▲▼ show movement vs last month.' : ''}</p>
+      <p class="faint" style="font-size:11px; margin:12px 0 0;">Total Monthly Score = QA×50% + PO×30% + EC×20%. Click anyone for their full-year view.${(ipsState.manualScores || []).some(x => String(x.month).slice(0, 10) === ipsState.month) ? ' This month was scored by hand in the old tracker; admins and IPS can edit it from Annual Standing → Edit past months.' : ''}${prevRanks ? ' ▲▼ show movement vs last month.' : ''}</p>
     `;
   }
 
@@ -15011,6 +15115,7 @@ function renderIpsTables() {
     { id: 'po',    label: 'PO & EC Score',    icon: '📈' },
     { id: 'qa',    label: 'QA Accuracy',      icon: '🎯' },
     { id: 'score', label: 'Monthly Score',    icon: '🏆' },
+    { id: 'annual', label: 'Annual Standing', icon: '📊' },
   ];
   // Error Correction now lives INSIDE the Daily Entry tab (one place to
   // edit). If anything still points at the old 'ec' tab id (e.g. a
@@ -15026,6 +15131,7 @@ function renderIpsTables() {
     active === 'daily' ? buildDailySection() :
     active === 'po' ? buildPoSection() :
     active === 'qa' ? buildQaSection() :
+    active === 'annual' ? buildAnnualSection() :
     buildScoreSection();
 
   let workingDaysCheckHtml = '';
@@ -15129,6 +15235,8 @@ async function loadIpsPrevRanks() {
     const wd = ipsEffectiveWorkingDays(settingsRes.data, prevMonthIso);
 
     const totals = ipsRoster().map(emp => {
+      const manualPrev = ipsManualFor(emp.id, prevMonthIso);
+      if (manualPrev) return { id: emp.id, total: ipsManualAsScore(manualPrev).total, hasData: true };
       const mine = daily.filter(e => e.employee_id === emp.id);
       const byDate = {}; mine.forEach(e => { byDate[e.entry_date] = e; });
       const ratios = prevDates.map(d => {
@@ -15165,29 +15273,181 @@ async function loadIpsPrevRanks() {
 // each month with the exact same formulas as the live tabs.
 // =====================================================================
 
-async function openIpsYearModal(employeeId) {
-  const emp = state.employees.find(e => e.id === employeeId);
-  if (!emp) return;
-  const year = Number(ipsState.month.slice(0, 4));
-
-  openModal(`${emp.display_name} — ${year}`, '<div class="loading-row">Loading…</div>');
-
-  const monthIsosForYear = Array.from({ length: 12 }, (_, m) => `${year}-${String(m + 1).padStart(2, '0')}-01`);
-  const [dailyRes, settingsRes, monthlyQaMaps] = await Promise.all([
-    sb.from('ips_daily_entries').select('*').eq('employee_id', employeeId).gte('entry_date', `${year}-01-01`).lte('entry_date', `${year}-12-31`),
-    sb.from('ips_month_settings').select('*').gte('month', `${year}-01-01`).lte('month', `${year}-12-01`),
-    Promise.all(monthIsosForYear.map(mIso => fetchQaLeaderboardForPeriod(mIso.slice(0, 7)))),
-  ]);
-  if (dailyRes.error || settingsRes.error) {
-    openModal(`${emp.display_name} — ${year}`, '<p class="muted">Could not load the year data.</p>');
-    return;
+async function loadIpsAnnual(year) {
+  if (ipsState.annualLoading) return;
+  ipsState.annualLoading = true;
+  try {
+    await loadIpsManualScores();
+    const monthIsos = Array.from({ length: 12 }, (_, m) => `${year}-${String(m + 1).padStart(2, '0')}-01`);
+    const dailyQ = () => sb.from('ips_daily_entries').select('employee_id,entry_date,lq_value,md_value,peer_review_value,po_excluded,other_task,errors')
+      .gte('entry_date', `${year}-01-01`).lte('entry_date', `${year}-12-31`).order('entry_date').order('employee_id');
+    const head = await sb.from('ips_daily_entries').select('*', { count: 'exact', head: true }).gte('entry_date', `${year}-01-01`).lte('entry_date', `${year}-12-31`);
+    const pages = Math.max(1, Math.ceil((head.count || 0) / 1000));
+    const [settingsRes, qaMaps, ...pageRes] = await Promise.all([
+      sb.from('ips_month_settings').select('*').gte('month', `${year}-01-01`).lte('month', `${year}-12-01`),
+      Promise.all(monthIsos.map(mIso => fetchQaLeaderboardForPeriod(mIso.slice(0, 7)))),
+      ...Array.from({ length: pages }, (_, i) => dailyQ().range(i * 1000, i * 1000 + 999)),
+    ]);
+    const failed = settingsRes.error || pageRes.find(r => r.error);
+    if (failed) { console.error('annual load', failed.error || failed); showToast('Could not load the annual standing.', true); ipsState.annual = { year, rows: [] }; return; }
+    const daily = pageRes.flatMap(r => r.data || []);
+    const byEmp = {};
+    daily.forEach(e => { (byEmp[e.employee_id] = byEmp[e.employee_id] || []).push(e); });
+    const rows = ipsRoster().map(emp => {
+      const months = ipsYearMonthRows(emp.id, year, byEmp[emp.id] || [], settingsRes.data || [], qaMaps);
+      const withData = months.filter(x => !x.empty);
+      return { emp, months, avg: withData.length ? withData.reduce((a, x) => a + x.total, 0) / withData.length : null };
+    });
+    ipsState.annual = { year, rows };
+  } catch (err) {
+    console.error('annual load failed', err);
+    ipsState.annual = { year, rows: [] };
+  } finally {
+    ipsState.annualLoading = false;
+    if (state.currentView === 'ips' && ipsState.tab === 'annual') renderIpsTables();
   }
-  const daily = dailyRes.data || [];
-  const settings = settingsRes.data || [];
+}
 
+// Admin/IPS: type over (or add) a month's QA / PO / EC per person.
+// Percent in, fraction stored. Blank all three = remove the override.
+function openIpsQaEditModal() {
+  if (!canResolveIpsQaDisputes()) { showToast('Only Kristina can edit QA scores.', true); return; }
+  if (ipsState.qaOverridesError) { showToast('Needs setup — run the QA edit SQL file in Supabase first.', true); return; }
+  const period = ipsState.month.slice(0, 7);
+  const roster = ipsRoster().slice().sort((a, b) => a.display_name.localeCompare(b.display_name));
+  const inp = (emp, f, val, w) => `<input type="number" step="0.01" min="0" class="ips-qae-in" data-emp="${emp.id}" data-f="${f}" data-orig="${val}" value="${val}" style="width:${w}px; padding:4px 6px; text-align:center; border-radius:6px; border:1px solid var(--line); font-family:inherit; font-size:12px;">`;
+  const rowsHtml = roster.map(emp => {
+    const cur = ipsState.qaLeaderboard.get(emp.id) || {};
+    const q = cur.score != null ? String(round2(cur.score)) : '';
+    return `<tr data-row="${emp.id}" style="border-bottom:1px solid var(--line-soft);">
+      <td style="padding:5px 8px; font-weight:600; white-space:nowrap;">${escapeHtml(emp.display_name)}${cur.edited ? ' ✎' : ''}</td>
+      <td style="padding:3px 4px; text-align:center;">${inp(emp, 'score', q, 80)}</td>
+      <td style="padding:3px 4px; text-align:center;">${inp(emp, 'major', String(cur.major || 0), 60)}</td>
+      <td style="padding:3px 4px; text-align:center;">${inp(emp, 'minor', String(cur.minor || 0), 60)}</td>
+    </tr>`;
+  }).join('');
+  openModal(`Edit QA scores — ${ipsMonthLabel(ipsState.month)}`, `
+    <p class="faint" style="font-size:11.5px; margin:0 0 10px;">Type the correct QA % (e.g. 98.5) and the Major / Minor counts. Only the rows you change are saved, and they replace the review-system numbers for this month. To go back to the review system's number, clear the QA % box and save. Use the month arrows on the IPS page to edit another month.</p>
+    <div style="max-height:56vh; overflow:auto; border:1px solid var(--line-soft); border-radius:8px;">
+      <table style="border-collapse:collapse; width:100%;">
+        <thead><tr style="font-size:10.5px; text-transform:uppercase; color:var(--ink-faint); position:sticky; top:0; background:var(--paper-raised);"><th style="padding:6px 8px; text-align:left;">Agent</th><th>QA %</th><th>Major</th><th>Minor</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn btn-primary" id="ips-qae-save">Save changes</button></div>`);
+  document.getElementById('ips-qae-save').addEventListener('click', async () => {
+    const upserts = [], deletes = [];
+    for (const tr of document.querySelectorAll('tr[data-row]')) {
+      const empId = tr.dataset.row;
+      const ins = [...tr.querySelectorAll('.ips-qae-in')];
+      if (!ins.some(i => i.value !== i.dataset.orig)) continue;
+      const v = Object.fromEntries(ins.map(i => [i.dataset.f, i.value.trim()]));
+      if (v.score === '') { const ex = (ipsState.qaOverrides || []).find(o => o.employee_id === empId && o.period === period); if (ex) deletes.push(ex.id); continue; }
+      const score = parseFloat(v.score);
+      if (isNaN(score) || score < 0) { showToast('QA % must be a number.', true); return; }
+      upserts.push({ employee_id: empId, period, score, major: parseInt(v.major || '0', 10) || 0, minor: parseInt(v.minor || '0', 10) || 0, updated_by: state.profile.display_name, updated_at: new Date().toISOString() });
+    }
+    if (!upserts.length && !deletes.length) { showToast('Nothing changed.'); return; }
+    if (upserts.length) {
+      const { error } = await sb.from('ips_qa_overrides').upsert(upserts, { onConflict: 'employee_id,period' });
+      if (error) { console.error(error); showToast('Could not save (only Kristina can edit QA).', true); return; }
+    }
+    if (deletes.length) {
+      const { error } = await sb.from('ips_qa_overrides').delete().in('id', deletes);
+      if (error) { console.error(error); showToast('Could not clear some rows.', true); return; }
+    }
+    showToast(`Saved ${upserts.length + deletes.length} change${upserts.length + deletes.length === 1 ? '' : 's'}.`);
+    ipsState.annual = null; ipsState._prevRanks = null; ipsState._prevRanksLoading = null;
+    qaLeaderboardPeriodCache.clear();
+    await loadIpsQaOverrides();
+    await loadQaLeaderboard();
+    closeModal();
+    renderIpsTables();
+  });
+}
+function openIpsManualScoresModal(year, monthIso) {
+  if (!canManageIps()) { showToast('Only admins and IPS can edit past scores.', true); return; }
+  if (ipsState.manualScoresError) { showToast('Needs setup — run the manual scores SQL file in Supabase first.', true); return; }
+  const nowMonth = isoDate(new Date()).slice(0, 7) + '-01';
+  const months = Array.from({ length: 12 }, (_, m) => `${year}-${String(m + 1).padStart(2, '0')}-01`).filter(m => m <= nowMonth);
+  if (!months.length) { showToast('No past months to edit for this year.', true); return; }
+  const sel = monthIso && months.includes(monthIso) ? monthIso : months[0];
+  const pct = (v) => v == null ? '' : String(Math.round(Number(v) * 10000) / 100);
+  const roster = ipsRoster().slice().sort((a, b) => a.display_name.localeCompare(b.display_name));
+  const inp = (emp, f, val) => `<input type="number" step="0.01" class="ips-man-in" data-emp="${emp.id}" data-f="${f}" data-orig="${val}" value="${val}" style="width:78px; padding:4px 6px; text-align:center; border-radius:6px; border:1px solid var(--line); font-family:inherit; font-size:12px;">`;
+  const rowsHtml = roster.map(emp => {
+    const man = ipsManualFor(emp.id, sel);
+    const q = man ? pct(man.qa) : '', p = man ? pct(man.po) : '', e = man ? pct(man.ec) : '';
+    return `<tr data-row="${emp.id}" style="border-bottom:1px solid var(--line-soft);">
+      <td style="padding:5px 8px; font-weight:600; white-space:nowrap;">${escapeHtml(emp.display_name)}</td>
+      <td style="padding:3px 4px; text-align:center;">${inp(emp, 'qa', q)}</td>
+      <td style="padding:3px 4px; text-align:center;">${inp(emp, 'po', p)}</td>
+      <td style="padding:3px 4px; text-align:center;">${inp(emp, 'ec', e)}</td>
+      <td class="ips-man-total" style="padding:3px 8px; text-align:center; font-weight:700; color:var(--teal);">—</td>
+    </tr>`;
+  }).join('');
+  const html = `
+    <div style="display:flex; align-items:center; gap:10px; margin:0 0 10px; flex-wrap:wrap;">
+      <label style="font-size:12px; font-weight:600;">Month:</label>
+      <select id="ips-man-month" style="padding:6px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
+        ${months.map(m => `<option value="${m}" ${m === sel ? 'selected' : ''}>${ipsMonthLabel(m)}</option>`).join('')}
+      </select>
+      <span class="faint" style="font-size:11.5px;">Enter percents (e.g. 98 or 80.9). These replace the live numbers for that month. Leave a row blank to use live data.</span>
+    </div>
+    <div style="max-height:56vh; overflow:auto; border:1px solid var(--line-soft); border-radius:8px;">
+      <table style="border-collapse:collapse; width:100%;">
+        <thead><tr style="font-size:10.5px; text-transform:uppercase; color:var(--ink-faint); position:sticky; top:0; background:var(--paper-raised);"><th style="padding:6px 8px; text-align:left;">Agent</th><th>QA %</th><th>PO %</th><th>EC %</th><th>Total</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;"><button class="btn btn-primary" id="ips-man-save">Save changes</button></div>`;
+  openModal(`Edit past scores — ${year}`, html);
+  const recalc = (tr) => {
+    const g = f => parseFloat(tr.querySelector(`[data-f="${f}"]`).value);
+    const q = g('qa'), p = g('po'), e = g('ec');
+    tr.querySelector('.ips-man-total').textContent = [q, p, e].every(v => !isNaN(v)) ? (q * 0.5 + p * 0.3 + e * 0.2).toFixed(2) + '%' : '—';
+  };
+  document.querySelectorAll('tr[data-row]').forEach(tr => { recalc(tr); tr.querySelectorAll('input').forEach(i => i.addEventListener('input', () => recalc(tr))); });
+  document.getElementById('ips-man-month').addEventListener('change', (e) => openIpsManualScoresModal(year, e.target.value));
+  document.getElementById('ips-man-save').addEventListener('click', async () => {
+    const upserts = [], deletes = [];
+    for (const tr of document.querySelectorAll('tr[data-row]')) {
+      const empId = tr.dataset.row;
+      const ins = [...tr.querySelectorAll('input')];
+      if (!ins.some(i => i.value !== i.dataset.orig)) continue; // untouched row
+      const vals = ins.map(i => i.value.trim());
+      if (vals.every(v => v === '')) { const ex = ipsManualFor(empId, sel); if (ex) deletes.push(ex.id); continue; }
+      if (vals.some(v => v === '' || isNaN(parseFloat(v)))) { showToast('Fill in QA, PO and EC for every row you change (or clear all three).', true); return; }
+      const [q, p, e] = vals.map(v => parseFloat(v) / 100);
+      upserts.push({ employee_id: empId, month: sel, qa: q, po: p, ec: e, updated_by: state.profile.display_name, updated_at: new Date().toISOString() });
+    }
+    if (!upserts.length && !deletes.length) { showToast('Nothing changed.'); return; }
+    if (upserts.length) {
+      const { error } = await sb.from('ips_manual_scores').upsert(upserts, { onConflict: 'employee_id,month' });
+      if (error) { console.error(error); showToast('Could not save the scores.', true); return; }
+    }
+    if (deletes.length) {
+      const { error } = await sb.from('ips_manual_scores').delete().in('id', deletes);
+      if (error) { console.error(error); showToast('Could not clear some rows.', true); return; }
+    }
+    showToast(`Saved ${upserts.length + deletes.length} change${upserts.length + deletes.length === 1 ? '' : 's'}.`);
+    ipsState.annual = null; ipsState._prevRanks = null; ipsState._prevRanksLoading = null;
+    await loadIpsManualScores();
+    closeModal();
+    renderIpsTables();
+  });
+}
+
+// One employee's 12 monthly rows for a year, from rows already fetched
+// (daily = just that person's daily entries). Shared by the full-year
+// popup and the Annual Standing tab so both always agree.
+function ipsYearMonthRows(employeeId, year, daily, settings, monthlyQaMaps) {
+  const monthIsosForYear = Array.from({ length: 12 }, (_, m) => `${year}-${String(m + 1).padStart(2, '0')}-01`);
   const monthRows = [];
   for (let m = 0; m < 12; m++) {
     const monthIso = monthIsosForYear[m];
+    const man = ipsManualFor(employeeId, monthIso);
+    if (man) { const sc = ipsManualAsScore(man); monthRows.push({ m, qa: sc.qa, po: sc.poRatioAvg, ec: sc.ec, total: sc.total, manual: true }); continue; }
     const dates = ipsDatesForMonth(monthIso);
     const dEntries = daily.filter(e => e.entry_date >= dates[0] && e.entry_date <= dates[dates.length - 1]);
     const setting = settings.find(x => x.month === monthIso) || null;
@@ -15237,6 +15497,30 @@ async function openIpsYearModal(employeeId) {
     const total = qa * 0.5 + po * 0.3 + (ec != null ? ec : 0) * 0.2;
     monthRows.push({ m, qa, po, ec, total });
   }
+  return monthRows;
+}
+
+async function openIpsYearModal(employeeId, yearOverride) {
+  const emp = state.employees.find(e => e.id === employeeId);
+  if (!emp) return;
+  const year = yearOverride || Number(ipsState.month.slice(0, 4));
+
+  openModal(`${emp.display_name} — ${year}`, '<div class="loading-row">Loading…</div>');
+
+  const monthIsosForYear = Array.from({ length: 12 }, (_, m) => `${year}-${String(m + 1).padStart(2, '0')}-01`);
+  const [dailyRes, settingsRes, monthlyQaMaps] = await Promise.all([
+    sb.from('ips_daily_entries').select('*').eq('employee_id', employeeId).gte('entry_date', `${year}-01-01`).lte('entry_date', `${year}-12-31`),
+    sb.from('ips_month_settings').select('*').gte('month', `${year}-01-01`).lte('month', `${year}-12-01`),
+    Promise.all(monthIsosForYear.map(mIso => fetchQaLeaderboardForPeriod(mIso.slice(0, 7)))),
+  ]);
+  if (dailyRes.error || settingsRes.error) {
+    openModal(`${emp.display_name} — ${year}`, '<p class="muted">Could not load the year data.</p>');
+    return;
+  }
+  const daily = dailyRes.data || [];
+  const settings = settingsRes.data || [];
+
+  const monthRows = ipsYearMonthRows(employeeId, year, daily, settings, monthlyQaMaps);
 
   const withData = monthRows.filter(r => !r.empty);
   const yearAvg = withData.length ? withData.reduce((s, r) => s + r.total, 0) / withData.length : null;
@@ -15806,6 +16090,12 @@ function attachIpsHandlers() {
   });
   document.getElementById('ips-save-working-days')?.addEventListener('click', saveIpsWorkingDays);
   document.getElementById('ips-confirm-working-days')?.addEventListener('click', confirmIpsWorkingDays);
+  document.getElementById('ips-annual-prev')?.addEventListener('click', () => { ipsState.annualYear = (ipsState.annualYear || Number(ipsState.month.slice(0, 4))) - 1; renderIpsTables(); });
+  document.getElementById('ips-annual-next')?.addEventListener('click', () => { ipsState.annualYear = (ipsState.annualYear || Number(ipsState.month.slice(0, 4))) + 1; renderIpsTables(); });
+  document.getElementById('ips-annual-refresh')?.addEventListener('click', () => { ipsState.annual = null; renderIpsTables(); });
+  document.getElementById('ips-qa-edit')?.addEventListener('click', openIpsQaEditModal);
+  document.getElementById('ips-annual-edit')?.addEventListener('click', () => openIpsManualScoresModal(ipsState.annualYear));
+  document.querySelectorAll('.ips-annual-row').forEach(row => row.addEventListener('click', () => openIpsYearModal(row.dataset.empId, ipsState.annualYear)));
 }
 
 // Turns a Supabase error into an actionable toast for the IPS tables.
