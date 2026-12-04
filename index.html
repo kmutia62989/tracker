@@ -2057,7 +2057,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-11-12-ot-rules-3';
+const APP_VERSION = '2026-11-13-ot-order-1';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -8718,19 +8718,43 @@ function renderOtFiling() {
     return recentDatesForSort.some(d => otEntryHasData(getOtEntry(employeeId, d)));
   }
 
+  // Order = first filed, first on the list. The newest OT date decides:
+  // whoever ticked availability / filed hours for it first is on top,
+  // in the order they filed. Next come people who filed on one of the
+  // other recent dates, then everyone else alphabetically. PIP last.
+  const latestDate = dates.slice().sort().slice(-1)[0];
+  const filedTimeFor = (empId, d) => {
+    const e = getOtEntry(empId, d);
+    if (!e) return null;
+    return e.filed_at || e.updated_at || e.created_at || '';
+  };
+  const filedGroup = (empId) => {
+    if (latestDate && getOtEntry(empId, latestDate)) return 0;
+    return hasAnyLoggedHours(empId) ? 1 : 2;
+  };
+  const earliestFiled = (empId) => {
+    const times = recentDatesForSort.map(d => filedTimeFor(empId, d)).filter(t => t != null && t !== '');
+    return times.length ? times.sort()[0] : '';
+  };
   const roster = activeRoster()
     .sort((a, b) => a.display_name.localeCompare(b.display_name))
     .sort((a, b) => {
-      // PIP employees always sink to the very bottom, below even
-      // people who haven't logged anything yet — they can't file OT
-      // at all, so there's nothing for them to be prioritized for.
       const aPip = a.is_pip ? 1 : 0;
       const bPip = b.is_pip ? 1 : 0;
       if (aPip !== bPip) return aPip - bPip;
-      const aHas = hasAnyLoggedHours(a.id) ? 0 : 1;
-      const bHas = hasAnyLoggedHours(b.id) ? 0 : 1;
-      return aHas - bHas;
+      const ga = filedGroup(a.id), gb = filedGroup(b.id);
+      if (ga !== gb) return ga - gb;
+      if (ga === 0) {
+        const ta = filedTimeFor(a.id, latestDate) || '', tb = filedTimeFor(b.id, latestDate) || '';
+        if (ta !== tb) return ta < tb ? -1 : 1;
+      } else if (ga === 1) {
+        const ta = earliestFiled(a.id), tb = earliestFiled(b.id);
+        if (ta !== tb) return ta < tb ? -1 : 1;
+      }
+      return 0;
     });
+  const filedOrderRank = {};
+  roster.filter(e => !e.is_pip && filedGroup(e.id) === 0).forEach((e, i) => { filedOrderRank[e.id] = i + 1; });
 
   if (!dates.length) {
     el.innerHTML = `
@@ -8948,6 +8972,7 @@ function renderOtFiling() {
       <tr style="border-bottom:1px solid var(--line-soft); ${isMe ? 'background:var(--row-highlight);' : ''} ${isPip ? 'opacity:0.6;' : ''}">
         <td style="padding:8px 10px; font-weight:700; color:var(--ink);">
           <div style="display:flex; align-items:center; gap:6px;">
+            ${filedOrderRank[emp.id] ? `<span title="Order filed for ${escapeHtml(formatOtDateHeader(latestDate))}" style="font-size:10px; font-weight:700; color:var(--teal); background:var(--teal-wash); border-radius:999px; padding:1px 7px; min-width:18px; text-align:center;">#${filedOrderRank[emp.id]}</span>` : ''}
             <span>${escapeHtml(emp.display_name)}</span>
             ${admin
               ? `<button type="button" class="ot-pip-toggle-btn" data-emp-id="${emp.id}" data-currently-pip="${isPip ? '1' : '0'}" title="${isPip ? 'Tagged as PIP — click to remove' : 'Click to tag as PIP'}" style="
@@ -9508,8 +9533,15 @@ async function saveOtAvailability(employeeId, filingDate, checked) {
     available_for_ot: true,
     updated_at: new Date().toISOString(),
   };
+  // Remember WHEN they first filed so the list can be ordered first-come.
+  if (!existing || !existing.filed_at) payload.filed_at = new Date().toISOString();
 
-  const { error } = await sb.from('ot_hours_entries').upsert(payload, { onConflict: 'employee_id,filing_date' });
+  let { error } = await sb.from('ot_hours_entries').upsert(payload, { onConflict: 'employee_id,filing_date' });
+  if (error && /filed_at/i.test(error.message || '')) {
+    // Column not added yet - save without it so filing still works.
+    delete payload.filed_at;
+    ({ error } = await sb.from('ot_hours_entries').upsert(payload, { onConflict: 'employee_id,filing_date' }));
+  }
   if (error) {
     console.error(error);
     showToast(/column .*available_for_ot.* does not exist/i.test(error.message || '') ? 'Needs setup — run add_ot_availability_columns.sql in Supabase.' : 'Could not save.', true);
