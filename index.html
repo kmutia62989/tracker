@@ -2057,7 +2057,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-11-13-ot-order-1';
+const APP_VERSION = '2026-12-05-ips-workdays-2';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -13477,6 +13477,18 @@ async function loadIpsData() {
   ipsState.monthSettings = settingsRes.data || null;
   ipsState.loaded = true;
 
+  // First time anyone with edit rights opens a month that has no working
+  // days saved, write the Mon-Fri count so the month is never left blank.
+  // They stay editable; the banner in the IPS tab asks to check them.
+  try {
+    const thisMonthStart = isoDate(new Date()).slice(0, 7) + '-01';
+    if (!ipsState.monthSettings && canManageIps() && monthStart <= thisMonthStart) {
+      const auto = { month: monthStart, working_days: ipsWeekdaysInMonth(monthStart), updated_by: IPS_AUTO_WORKING_DAYS_BY, updated_at: new Date().toISOString() };
+      const { data: created } = await sb.from('ips_month_settings').upsert(auto, { onConflict: 'month', ignoreDuplicates: true }).select().maybeSingle();
+      ipsState.monthSettings = created || auto;
+    }
+  } catch (e) { console.warn('auto working days', e); }
+
   // Correction requests aren't fatal if the table/RLS isn't set up yet
   // (older deployments before this feature) — degrade quietly rather
   // than blocking the whole IPS tab from loading.
@@ -14276,9 +14288,28 @@ function ipsErrorsSum(employeeId, dates) {
   }, 0);
 }
 
+// Working days = Monday-Friday count of the month, filled in automatically
+// (no more blank months). A value saved by an admin always wins. Months
+// that haven't started yet stay 0 so nothing is scored early.
+const IPS_AUTO_WORKING_DAYS_BY = 'Auto (Mon-Fri)';
+function ipsWeekdaysInMonth(monthIso) {
+  // Company holiday every year: Dec 25 through Jan 1 - those weekdays
+  // are not working days.
+  return ipsDatesForMonth(monthIso).filter(d => {
+    const mm = Number(d.slice(5, 7)), dd = Number(d.slice(8, 10));
+    return !((mm === 12 && dd >= 25) || (mm === 1 && dd === 1));
+  }).length;
+}
+function ipsEffectiveWorkingDays(settingRow, monthIso) {
+  if (settingRow && Number(settingRow.working_days) > 0) return Number(settingRow.working_days);
+  const thisMonth = isoDate(new Date()).slice(0, 7) + '-01';
+  if (monthIso > thisMonth) return 0;
+  return ipsWeekdaysInMonth(monthIso);
+}
+
 function ipsErrorCorrectionPct(employeeId, dates) {
   const errors = ipsErrorsSum(employeeId, dates);
-  const workingDays = ipsState.monthSettings ? Number(ipsState.monthSettings.working_days || 0) : 0;
+  const workingDays = ipsEffectiveWorkingDays(ipsState.monthSettings, ipsState.month);
   if (!workingDays) return null;
   // Full precision — rounding happens only at DISPLAY time. Rounding the
   // fraction here (round2 → 0.95) silently snapped EC to whole-percent
@@ -14449,7 +14480,7 @@ function renderIpsTables() {
   if (!ipsState.day || !dates.includes(ipsState.day)) ipsState.day = ipsDefaultDay(dates);
   const roster = ipsRoster();
   const admin = canManageIps();
-  const workingDays = ipsState.monthSettings ? ipsState.monthSettings.working_days : '';
+  const workingDays = ipsEffectiveWorkingDays(ipsState.monthSettings, ipsState.month) || '';
 
   function rosterRowStyle(emp) {
     return emp.id === state.profile.employee_id ? 'background:var(--row-highlight);' : '';
@@ -14460,7 +14491,7 @@ function renderIpsTables() {
     const day = ipsState.day;
     const dayIdx = dates.indexOf(day);
     const isFirst = dayIdx === 0, isLast = dayIdx === dates.length - 1;
-    const workingDays = ipsState.monthSettings ? ipsState.monthSettings.working_days : '';
+    const workingDays = ipsEffectiveWorkingDays(ipsState.monthSettings, ipsState.month) || '';
 
     // Team totals for the day
     let teamLq = 0, teamMd = 0, loggedCount = 0;
@@ -14675,7 +14706,7 @@ function renderIpsTables() {
   }
 
   function buildPoSection() {
-    const workingDays = ipsState.monthSettings ? ipsState.monthSettings.working_days : '';
+    const workingDays = ipsEffectiveWorkingDays(ipsState.monthSettings, ipsState.month) || '';
     const rows = roster.map(emp => {
       const ratioAvg = ipsPoRatioAverage(emp.id, dates);
       const poTotal = ipsPoTotal(emp.id, dates);
@@ -14997,7 +15028,21 @@ function renderIpsTables() {
     active === 'qa' ? buildQaSection() :
     buildScoreSection();
 
+  let workingDaysCheckHtml = '';
+  if (admin && ipsState.monthSettings && ipsState.monthSettings.updated_by === IPS_AUTO_WORKING_DAYS_BY) {
+    const wdv = ipsState.monthSettings.working_days;
+    workingDaysCheckHtml = `
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:12px 16px; margin:0 0 16px; border-radius:12px; background:var(--amber-wash, #FFF4DC); border:1px solid var(--amber, #D9A441);">
+        <span style="font-size:18px;">📅</span>
+        <div style="flex:1; min-width:220px; font-size:13px; line-height:1.45;">
+          <strong>Please check ${ipsMonthLabel(ipsState.month)} working days.</strong> It was filled in automatically as <strong>${wdv}</strong> (Monday–Friday). Subtract any holiday or fix it in <em>Daily Entry</em> if it's not right — this counts toward everyone's EC score.
+        </div>
+        <button class="btn btn-primary btn-sm" id="ips-confirm-working-days">Looks right ✓</button>
+      </div>`;
+  }
+
   el.innerHTML = `
+    ${workingDaysCheckHtml}
     ${missedOutputsHtml}
     ${approvalInboxHtml}
     ${snapshotHtml}
@@ -15081,7 +15126,7 @@ async function loadIpsPrevRanks() {
     if (dailyRes.error) return;
 
     const daily = dailyRes.data || [];
-    const wd = settingsRes.data ? Number(settingsRes.data.working_days || 0) : 0;
+    const wd = ipsEffectiveWorkingDays(settingsRes.data, prevMonthIso);
 
     const totals = ipsRoster().map(emp => {
       const mine = daily.filter(e => e.employee_id === emp.id);
@@ -15186,7 +15231,7 @@ async function openIpsYearModal(employeeId) {
     }).filter(r => r != null);
     const po = ratios.length ? ratios.reduce((s, r) => s + r, 0) / ratios.length : 0;
     const qa = qaRow && qaRow.score != null ? Math.max(0, qaRow.score) / 100 : 0;
-    const wd = setting ? Number(setting.working_days || 0) : 0;
+    const wd = ipsEffectiveWorkingDays(setting, monthIso);
     const errorsSum = dEntries.reduce((s, e) => s + (e.errors != null ? Number(e.errors) : 0), 0);
     const ec = wd ? (1 - (errorsSum / wd)) : null;
     const total = qa * 0.5 + po * 0.3 + (ec != null ? ec : 0) * 0.2;
@@ -15392,7 +15437,7 @@ async function downloadIpsMultiMonthReport(startMonth, endMonth) {
     const dates = ipsDatesForMonth(monthIso);
     const dateHeaders = dates.map(d => formatMonthDay(d));
     const monthLabel = ipsMonthLabel(monthIso);
-    const workingDays = (settings.find(s => s.month === monthIso) || {}).working_days || '';
+    const workingDays = ipsEffectiveWorkingDays(settings.find(s => s.month === monthIso) || null, monthIso) || '';
     const qaMap = qaMapByMonthIso[monthIso];
 
     const dailyFor = (empId, dateIso) => daily.find(e => e.employee_id === empId && e.entry_date === dateIso) || null;
@@ -15483,7 +15528,7 @@ function downloadIpsReport() {
   const dates = ipsDatesForMonth(ipsState.month);
   const roster = ipsRoster();
   const monthLabel = ipsMonthLabel(ipsState.month);
-  const workingDays = ipsState.monthSettings ? ipsState.monthSettings.working_days : '';
+  const workingDays = ipsEffectiveWorkingDays(ipsState.monthSettings, ipsState.month) || '';
   const dateHeaders = dates.map(d => formatMonthDay(d));
 
   // Each section = one tab in the report window AND one block in the CSV.
@@ -15760,6 +15805,7 @@ function attachIpsHandlers() {
     });
   });
   document.getElementById('ips-save-working-days')?.addEventListener('click', saveIpsWorkingDays);
+  document.getElementById('ips-confirm-working-days')?.addEventListener('click', confirmIpsWorkingDays);
 }
 
 // Turns a Supabase error into an actionable toast for the IPS tables.
@@ -16074,6 +16120,20 @@ async function clearIpsNotificationForRequest(requestId) {
 }
 
 
+
+async function confirmIpsWorkingDays() {
+  if (!canManageIps()) return;
+  const cur = ipsState.monthSettings;
+  if (!cur) return;
+  const { error } = await sb.from('ips_month_settings').upsert({
+    month: ipsState.month, working_days: cur.working_days,
+    updated_by: state.profile.display_name, updated_at: new Date().toISOString(),
+  }, { onConflict: 'month' });
+  if (error) { console.error(error); showToast(ipsSaveErrorMsg(error), true); return; }
+  showToast('Working days confirmed.');
+  await loadIpsData();
+  renderIpsTables();
+}
 
 async function saveIpsWorkingDays() {
   if (!canManageIps()) { showToast('Only admins and IPS can set working days.', true); return; }
