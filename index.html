@@ -2058,7 +2058,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-06-ot-audit-2';
+const APP_VERSION = '2026-12-06-ot-audit-4';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -8794,8 +8794,8 @@ function renderOtFiling() {
     const toggle = admin ? `<button type="button" class="ot-toggle-open-btn" data-date="${d}" data-open="${st.isOpen ? '1' : '0'}" style="display:block; margin:4px auto 0; font-size:10px; padding:1px 8px; border:1px solid var(--line); border-radius:999px; background:transparent; cursor:pointer; color:var(--ink-soft); font-family:inherit; text-transform:none; letter-spacing:0;">${st.isOpen ? 'Close filing' : 'Re-open filing'}</button>` : '';
     const defH = otDefaultHoursFor(d);
     const setHrs = admin
-      ? `<button type="button" class="ot-set-hours-btn" data-date="${d}" title="Hours agents plot for this date" style="display:block; margin:4px auto 0; font-size:10px; padding:1px 8px; border:1px solid var(--teal); border-radius:999px; background:transparent; cursor:pointer; color:var(--teal); font-family:inherit; text-transform:none; letter-spacing:0;">Set hours: ${defH > 0 ? defH + 'h' : 'none'} ✎</button>`
-      : (defH > 0 ? `<div style="margin-top:4px; font-size:10.5px; color:var(--teal); font-weight:700; text-transform:none; letter-spacing:0;">Plot ${defH}h</div>` : '');
+      ? `<button type="button" class="ot-set-hours-btn" data-date="${d}" title="Most hours agents can plot for this date" style="display:block; margin:4px auto 0; font-size:10px; padding:1px 8px; border:1px solid var(--teal); border-radius:999px; background:transparent; cursor:pointer; color:var(--teal); font-family:inherit; text-transform:none; letter-spacing:0;">Max hours: ${defH > 0 ? defH + 'h' : 'none'} ✎</button>`
+      : (defH > 0 ? `<div style="margin-top:4px; font-size:10.5px; color:var(--teal); font-weight:700; text-transform:none; letter-spacing:0;">Plot up to ${defH}h</div>` : '');
     return `<th colspan="2" style="padding:10px 8px; text-align:center; font-size:11px; font-weight:600; color:var(--ink-faint); text-transform:uppercase; letter-spacing:0.03em;">${formatOtDateHeader(d)}<div style="margin-top:4px; text-transform:none; letter-spacing:0;">${pill}</div>${toggle}${setHrs}</th>`;
   }).join('');
   const subHeaderCells = dates.map(() => `
@@ -8986,7 +8986,7 @@ function renderOtFiling() {
       const suggestedHours = suggestedHoursPerEmployeePerDate[i];
 
       // Plotted hours are locked for agents - changes go through an OT admin.
-      if (!admin && hasAssumed && Number(entry.assumed_hours) > 0 && !confirmed) {
+      if (!admin && hasAssumed && Number(entry.assumed_hours) > 0 && !confirmed && !(otDefaultHoursFor(d) > 0)) {
         const pend = otPendingRequest(emp.id, d);
         return `
         <td style="padding:4px; text-align:center;">
@@ -9006,7 +9006,7 @@ function renderOtFiling() {
       return `
         <td style="padding:4px; text-align:center;">
           <div style="position:relative; display:inline-block;">
-            <input type="number" min="0"  class="priolist-input ot-hours-input" data-emp-id="${emp.id}" data-date="${d}" value="${inputVal}"
+            <input type="number" min="0"  class="priolist-input ot-hours-input" data-emp-id="${emp.id}" data-date="${d}" value="${inputVal}" ${otDefaultHoursFor(d) > 0 ? `placeholder="max ${otDefaultHoursFor(d)}" title="You can plot up to ${otDefaultHoursFor(d)}h. More than that needs approval."` : ''}
               style="width:52px; padding:5px 4px; text-align:center; border-radius:6px; border:1px solid var(--line); font-family:inherit; font-size:12.5px;">
             ${badge}
           </div>
@@ -9266,21 +9266,13 @@ function otDefaultHoursFor(filingDate) {
 async function setOtDefaultHours(filingDate) {
   if (!isOtAdmin()) return;
   const cur = otDefaultHoursFor(filingDate);
-  const raw = prompt(`How many hours can agents plot for ${formatPrettyDate(filingDate)}?\n(Leave blank for no set number. Agents can ask for a different number, and you approve it.)`, cur > 0 ? String(cur) : '');
+  const raw = prompt(`What is the MOST hours agents can plot for ${formatPrettyDate(filingDate)}?\nThey can plot less on their own. Anything above this needs your approval.\n(Leave blank for no maximum.)`, cur > 0 ? String(cur) : '');
   if (raw === null) return;
   const val = raw.trim() === '' ? null : parseFloat(raw);
   if (val !== null && (isNaN(val) || val < 0)) { showToast('Enter a valid number of hours.', true); return; }
   const { error } = await writeOtFilingDateTotals(filingDate, { default_hours: val });
   if (error) { console.error(error); showToast(/default_hours/i.test(error.message || '') ? 'Needs setup — run the OT SQL file in Supabase first.' : 'Could not save the hours.', true); return; }
-  // Move everyone still sitting on the old number to the new one?
-  if (val !== null && cur > 0 && val !== cur) {
-    const same = state.otHoursEntries.filter(e => e.filing_date === filingDate && !e.confirmed && Number(e.assumed_hours) === cur);
-    if (same.length && confirm(`${same.length} agent${same.length === 1 ? ' is' : 's are'} plotted at ${cur}h. Change them to ${val}h too?`)) {
-      const { error: e2 } = await sb.from('ot_hours_entries').update({ assumed_hours: val, updated_at: new Date().toISOString() }).in('id', same.map(e => e.id));
-      if (e2) { console.error(e2); showToast('Could not update everyone.', true); }
-    }
-  }
-  showToast('Hours for this date saved.');
+  showToast('Maximum hours saved.');
   await Promise.all([loadOtFilingDates(), loadOtHoursEntries()]);
   renderOtFiling();
 }
@@ -9345,7 +9337,7 @@ function openOtChangeRequestModal(employeeId, filingDate) {
   if (otPendingRequest(employeeId, filingDate)) { showToast('You already have a pending request for this date.', true); return; }
   const cur = entry.assumed_hours != null ? Number(entry.assumed_hours) : 0;
   openModal('Request OT hours change', `
-    <p class="muted" style="font-size:12.5px; margin:0 0 12px;">Your plotted hours for ${escapeHtml(formatPrettyDate(filingDate))} are <strong>${cur}h</strong>. Changes need an OT admin's approval.</p>
+    <p class="muted" style="font-size:12.5px; margin:0 0 12px;">Your plotted hours for ${escapeHtml(formatPrettyDate(filingDate))} are <strong>${cur}h</strong>. ${otDefaultHoursFor(filingDate) > 0 ? `You can plot up to ${otDefaultHoursFor(filingDate)}h yourself - asking for more needs an OT admin's approval.` : `Changes need an OT admin's approval.`}</p>
     <form id="ot-req-form" style="display:flex; flex-direction:column; gap:12px;">
       <div class="field"><label for="ot-req-hours">New hours (0 = take my OT off)</label>
         <input type="number" id="ot-req-hours" min="0" step="1" required style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;"></div>
@@ -9359,6 +9351,15 @@ function openOtChangeRequestModal(employeeId, filingDate) {
     const reason = document.getElementById('ot-req-reason').value.trim();
     if (isNaN(nh) || nh < 0) { showToast('Enter a valid number of hours.', true); return; }
     if (nh === cur) { showToast('That is the same as your current hours.', true); return; }
+    if (nh > cur) {
+      const stq = otFilingStatus(filingDate, employeeId);
+      if (!stq.isOpen) { showToast('OT filing is closed for this date.', true); return; }
+      if (stq.pending != null && nh > stq.leftHours + 0.0001) {
+        showToast(`We only have ${stq.leftLeads} pending lead${stq.leftLeads === 1 ? '' : 's'} left to work on (${stq.leftHours} hr), so you can't ask for ${nh}h.`, true);
+        return;
+      }
+    }
+    if (otDefaultHoursFor(filingDate) > 0 && nh <= otDefaultHoursFor(filingDate)) { showToast(`You can type up to ${otDefaultHoursFor(filingDate)}h directly in the box - no approval needed.`, true); return; }
     const { error } = await sb.from('ot_change_requests').insert({
       employee_id: employeeId, filing_date: filingDate, current_hours: cur, requested_hours: nh, reason: reason || null,
       requested_by: state.profile.display_name,
@@ -9781,9 +9782,6 @@ async function saveOtAvailability(employeeId, filingDate, checked) {
     available_for_ot: true,
     updated_at: new Date().toISOString(),
   };
-  // If the admin set a number of hours for this date, plot it automatically.
-  const setHrs = otDefaultHoursFor(filingDate);
-  if (setHrs > 0 && !(existing && Number(existing.assumed_hours) > 0)) payload.assumed_hours = setHrs;
   // Remember WHEN they first filed so the list can be ordered first-come.
   if (!existing || !existing.filed_at) payload.filed_at = new Date().toISOString();
 
@@ -9826,7 +9824,7 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
     renderOtFiling();
     return;
   }
-  if (!isOtAdmin() && Number(existingCheck.assumed_hours) > 0) {
+  if (!isOtAdmin() && Number(existingCheck.assumed_hours) > 0 && !(otDefaultHoursFor(filingDate) > 0)) {
     showToast('Your plotted hours are locked. Use "Request change" so an OT admin can approve it.', true);
     renderOtFiling();
     return;
@@ -9844,12 +9842,7 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
   // Capacity rules (first filed, first to render). Lowering or clearing
   // hours is always allowed so the pool can free up for others.
   const setNum = otDefaultHoursFor(filingDate);
-  if (!isOtAdmin() && setNum > 0 && hours !== null && hours !== setNum) {
-    renderOtFiling();
-    openOtChangeRequestModal(employeeId, filingDate);
-    return;
-  }
-  if (hours !== null && hours > 0 && !(setNum > 0 && hours === setNum)) {
+  if (hours !== null && hours > 0) {
     const st = otFilingStatus(filingDate, employeeId);
     const currentlyFiled = existing && existing.assumed_hours != null ? Number(existing.assumed_hours) : 0;
     const increasing = hours > currentlyFiled;
@@ -9868,6 +9861,12 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
         return;
       }
     }
+  }
+  // Extra layer: more than the admin's maximum for this date needs approval.
+  if (!isOtAdmin() && setNum > 0 && hours !== null && hours > setNum) {
+    renderOtFiling();
+    openOtChangeRequestModal(employeeId, filingDate);
+    return;
   }
 
   // A full clear should genuinely DELETE the row, not leave it behind
@@ -9940,7 +9939,11 @@ function openOtConfirmModal(employeeId, filingDate) {
         <input type="number" id="ot-total-output" min="0" step="1" required value="${entry.total_output != null ? entry.total_output : ''}" placeholder="Enter the total output" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
         <p class="faint" style="font-size:11px; margin:4px 0 0;">Type your real total. Your hours can't be more than the output supports (100 output = 1 hr, e.g. 150 = up to 1.5 hr) or more than the hours you filed.</p>
       </div>
-      <button type="submit" class="btn btn-primary" style="justify-content:center;">Confirm</button>
+      <label style="display:flex; gap:8px; align-items:flex-start; font-size:12.5px; line-height:1.4;">
+        <input type="checkbox" id="ot-crosschecked" style="margin-top:2px;">
+        <span>I crosschecked this output against the system and it is correct.</span>
+      </label>
+      <button type="submit" class="btn btn-primary" style="justify-content:center;">Confirm and lock</button>
     </form>
   `;
 
@@ -9951,6 +9954,7 @@ function openOtConfirmModal(employeeId, filingDate) {
     const totalOutput = parseFloat(document.getElementById('ot-total-output').value);
     if (isNaN(actualHours) || actualHours < 0) { showToast('Enter a valid, non-negative number of hours.', true); return; }
     if (isNaN(totalOutput) || totalOutput < 0) { showToast('Enter a valid, non-negative total output.', true); return; }
+    if (!document.getElementById('ot-crosschecked').checked) { showToast('Please tick that you crosschecked the output.', true); return; }
 
     const outProblem = otOutputProblem(actualHours, totalOutput);
     const filedHrs = entry.assumed_hours != null ? Number(entry.assumed_hours) : null;
@@ -10002,7 +10006,7 @@ function openOtManageDatesModal() {
         <input type="date" id="ot-new-date" required style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
       </div>
       <div class="field" style="width:130px; margin:0;">
-        <label for="ot-new-hours">Hours to plot</label>
+        <label for="ot-new-hours">Max hours</label>
         <input type="number" id="ot-new-hours" min="0" step="1" placeholder="e.g. 8" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
       </div>
       <button type="submit" class="btn btn-primary" style="padding:9px 16px;">Add</button>
