@@ -2058,7 +2058,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-06-ot-audit-4';
+const APP_VERSION = '2026-12-06-ot-audit-5';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -8891,6 +8891,25 @@ function renderOtFiling() {
 
   const pendingRow = pendingBalancesPerDate.map(bal => `<td colspan="2" style="padding:8px;"><div style="display:flex; align-items:center; justify-content:center; font-size:12.5px; font-weight:600;">${bal != null ? bal : '—'}</div></td>`).join('');
 
+  // ---- Weekly totals (Mon-Sun week), shown as the last column(s) for payroll ----
+  const otWeekStart = (iso) => { const dt = new Date(iso + 'T00:00:00'); const day = (dt.getDay() + 6) % 7; dt.setDate(dt.getDate() - day); return dt.toISOString().slice(0, 10); };
+  const weekMap = {};
+  dates.forEach(d => { (weekMap[otWeekStart(d)] = weekMap[otWeekStart(d)] || []).push(d); });
+  const weeks = Object.keys(weekMap).sort().map(k => ({ key: k, dates: weekMap[k].slice().sort() }));
+  const shortD = (iso) => new Date(iso + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const countedHours = (entry) => {
+    if (!entry) return { h: 0, unconf: false };
+    if (entry.confirmed) return { h: Number(entry.actual_hours) || 0, unconf: false };
+    const h = Number(entry.assumed_hours) || 0;
+    return { h, unconf: h > 0 };
+  };
+  const weekTotalFor = (empId, wk) => wk.dates.reduce((acc, d) => { const c = countedHours(getOtEntry(empId, d)); return { h: acc.h + c.h, unconf: acc.unconf || c.unconf }; }, { h: 0, unconf: false });
+  const weekHeaderCells = weeks.map(wk => `<th rowspan="2" style="padding:10px 8px; text-align:center; font-size:11px; font-weight:700; color:var(--teal); text-transform:uppercase; letter-spacing:0.03em; vertical-align:bottom; border-left:2px solid var(--line);">Total OT hrs<div style="font-weight:500; text-transform:none; letter-spacing:0; font-size:10.5px; color:var(--ink-faint); margin-top:2px;">${escapeHtml(shortD(wk.dates[0]))}${wk.dates.length > 1 ? ' – ' + escapeHtml(shortD(wk.dates[wk.dates.length - 1])) : ''}</div></th>`).join('');
+  const weekCellsFor = (empId) => weeks.map(wk => { const t = weekTotalFor(empId, wk); return `<td style="padding:8px; text-align:center; font-weight:700; font-size:13px; border-left:2px solid var(--line); color:${t.h > 0 ? 'var(--ink)' : 'var(--ink-faint)'};" ${t.unconf ? 'title="Includes hours not yet confirmed by an admin"' : ''}>${t.h > 0 ? round2(t.h) + (t.unconf ? '*' : '') : '—'}</td>`; }).join('');
+  const weekPad = weeks.length ? `<td colspan="${weeks.length}" style="border-left:2px solid var(--line);"></td>` : '';
+  const weekTeamTotals = weeks.map(wk => { const sum = roster.reduce((a, e) => a + weekTotalFor(e.id, wk).h, 0); return `<td style="padding:8px; text-align:center; font-weight:700; font-size:13px; border-left:2px solid var(--line);">${sum > 0 ? round2(sum) : '—'}</td>`; }).join('');
+  const teamHoursRow = dates.map(d => { const sum = roster.reduce((a, e) => a + countedHours(getOtEntry(e.id, d)).h, 0); return `<td colspan="2" style="padding:8px;"><div style="display:flex; align-items:center; justify-content:center; font-size:12.5px; font-weight:700;">${sum > 0 ? round2(sum) : '—'}</div></td>`; }).join('');
+
   const bodyRows = roster.map(emp => {
     const isMe = emp.id === state.profile.employee_id;
     const isPip = !!emp.is_pip;
@@ -9030,6 +9049,7 @@ function renderOtFiling() {
           </div>
         </td>
         ${cells}
+        ${weekCellsFor(emp.id)}
       </tr>
     `;
   }).join('');
@@ -9056,11 +9076,13 @@ function renderOtFiling() {
         <colgroup>
           <col style="width:230px;">
           ${dates.map(() => '<col style="width:90px;"><col style="width:90px;">').join('')}
+          ${weeks.map(() => '<col style="width:110px;">').join('')}
         </colgroup>
         <thead>
           <tr class="ot-filing-header-row">
             <th rowspan="2" style="padding:10px; text-align:left; font-size:11px; font-weight:600; color:var(--ink-faint); text-transform:uppercase; letter-spacing:0.03em; vertical-align:bottom;">Agent</th>
               ${headerCells}
+              ${weekHeaderCells}
             </tr>
             <tr>
               ${subHeaderCells}
@@ -9070,9 +9092,15 @@ function renderOtFiling() {
             ${bodyRows}
           </tbody>
           <tfoot>
+            <tr style="border-top:2px solid var(--line);">
+              <td style="padding:8px 10px; font-weight:700; font-size:12px;">Team total OT hours</td>
+              ${teamHoursRow}
+              ${weekTeamTotals}
+            </tr>
             <tr style="background:var(--teal-wash); border-top:2px solid var(--line);">
               <td style="padding:8px 10px; font-weight:700; font-size:12px;"># of Heads working</td>
               ${headsRow}
+              ${weekPad}
             </tr>
             <tr style="background:var(--teal-wash);">
               <td style="padding:8px 10px; font-weight:700; font-size:12px;">
@@ -9080,6 +9108,7 @@ function renderOtFiling() {
                 <span class="faint" style="font-weight:500; font-size:11px;">(total: ${totalLeadsToValidate})</span>
               </td>
               ${leadsRow}
+              ${weekPad}
             </tr>
             <tr style="border-top:2px solid var(--line);">
               <td style="padding:8px 10px;">
@@ -9087,6 +9116,7 @@ function renderOtFiling() {
                 <div class="faint" style="font-size:10.5px; margin-top:2px;">Auto-split across everyone who's confirmed OT for that date.</div>
               </td>
               ${estimatedPendingLeadsRow}
+              ${weekPad}
             </tr>
             <tr>
               <td style="padding:8px 10px; font-weight:700; font-size:12px;">
@@ -9094,10 +9124,12 @@ function renderOtFiling() {
                 <div class="faint" style="font-weight:500; font-size:10.5px; margin-top:2px;">Estimated Pending Leads minus that date's own leads to validate</div>
               </td>
               ${pendingRow}
+              ${weekPad}
             </tr>
           </tfoot>
       </table>
       </div>
+      <p class="faint" style="font-size:11px; margin:10px 0 0;">Total OT hrs = the week's confirmed hours per agent (Saturday + Sunday added together). A * means it still includes hours an admin hasn't confirmed yet.</p>
     </div>
     <style>
       /* The card itself has no overflow set, so the page stays the
