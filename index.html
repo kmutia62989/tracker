@@ -1024,6 +1024,7 @@ const state = {
   accountHubTab: 'leave-tracker', // active tab in Account Hub
   otFilingDates: [],   // open OT filing dates (admin-managed)
   otHoursEntries: [],  // OT hours entries
+  otChangeRequests: [], // agents' requests to change plotted OT hours
   calendarMonth: new Date().getMonth(),
   calendarYear: new Date().getFullYear(),
   currentView: 'dashboard',
@@ -2057,7 +2058,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-05-qa-edit-2';
+const APP_VERSION = '2026-12-06-ot-audit-2';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -2206,6 +2207,7 @@ async function loadAllData() {
     loadLiRestrictionEntries(),
     loadOtFilingDates(),
     loadOtHoursEntries(),
+    loadOtChangeRequests(),
     loadLeaveNotifications(),
   ]).then(() => {
     renderCurrentView();
@@ -2501,6 +2503,13 @@ async function loadOtFilingDates() {
   state.otFilingDates = data || [];
 }
 
+async function loadOtChangeRequests() {
+  try {
+    const { data, error } = await sb.from('ot_change_requests').select('*').order('requested_at', { ascending: false }).limit(500);
+    state.otChangeRequests = error ? [] : (data || []);
+    state.otChangeRequestsErr = error ? (error.message || 'error') : null;
+  } catch (e) { state.otChangeRequests = []; }
+}
 async function loadOtHoursEntries() {
   const { data, error } = await sb.from('ot_hours_entries').select('*');
   if (error) { showToast('Could not load OT hours entries.', true); return; }
@@ -3214,6 +3223,7 @@ function renderDashboardEntry() {
   renderDashboard(); // instant paint from cache, avoids a loading flash
   Promise.all([
     loadOtHoursEntries(),
+    loadOtChangeRequests(),
     loadOtFilingDates(),
     loadLeaveEntries(),
     loadPayrollConfirmations(),
@@ -8026,11 +8036,16 @@ function startOtFilingPolling() {
     applyRealtimePatch(payload, () => state.otHoursEntries, (v) => { state.otHoursEntries = v; });
     rerender();
   });
+  subscribeRealtime('ot_change_requests', 'ot_change_requests', async () => {
+    await loadOtChangeRequests();
+    rerender();
+  });
 }
 
 function stopOtFilingPolling() {
   unsubscribeRealtime('ot_filing_dates');
   unsubscribeRealtime('ot_hours_entries');
+  unsubscribeRealtime('ot_change_requests');
 }
 
 // Live-updates Team Funds via Realtime across all its tables (ledger,
@@ -8590,7 +8605,7 @@ function otMissedFor(employeeId) {
     const d = rec.filing_date;
     if (d < OT_ENFORCE_FROM || !otShiftEnded(d)) return;
     const e = getOtEntry(employeeId, d);
-    if (e && !e.confirmed && e.assumed_hours != null && Number(e.assumed_hours) > 0) out.push({ date: d, entry: e });
+    if (e && !e.confirmed && e.assumed_hours != null && Number(e.assumed_hours) > 0 && e.total_output == null) out.push({ date: d, entry: e });
   });
   return out.sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -8620,7 +8635,7 @@ function otMissedAlertHtml(compact) {
         <div style="margin-top:8px;">
           ${compact
             ? `<button class="btn btn-primary btn-sm" onclick="switchView('ot-filing')">Go to OT Hours Filing</button>`
-            : `<button class="btn btn-primary btn-sm" onclick="openOtConfirmModal('${first.entry.employee_id}','${first.date}')">Add my output now</button>`}
+            : `<button class="btn btn-primary btn-sm" onclick="document.querySelector('.ot-output-input')?.focus()">Add my output now</button>`}
         </div>
       </div>
     </div>`;
@@ -8643,6 +8658,7 @@ async function toggleOtDateOpen(filingDate, makeOpen) {
   showToast(makeOpen ? 'OT filing re-opened for this date.' : 'OT filing closed for this date.');
   await loadOtFilingDates();
   renderOtFiling();
+  if (makeOpen) await setOtDefaultHours(filingDate);
 }
 
 function renderOtFiling() {
@@ -8666,6 +8682,7 @@ function renderOtFiling() {
       <div id="ot-actions-menu" style="display:none; position:absolute; top:calc(100% + 6px); right:0; z-index:50; background:var(--paper-raised); border-radius:8px; box-shadow:var(--shadow-lg); min-width:160px; overflow:hidden;">
         <div class="ot-actions-option" data-action="manage-dates" style="padding:9px 14px; font-size:12.5px; color:var(--ink); cursor:pointer;">Manage dates</div>
         <div class="ot-actions-option" data-action="download-report" style="padding:9px 14px; font-size:12.5px; color:var(--ink); cursor:pointer;">Download report</div>
+        <div class="ot-actions-option" data-action="audit-trail" style="padding:9px 14px; font-size:12.5px; color:var(--ink); cursor:pointer;">Audit trail</div>
         ${isAdmin() ? `<div class="ot-actions-option" data-action="reset" style="padding:9px 14px; font-size:12.5px; color:var(--coral); cursor:pointer; border-top:1px solid var(--line-soft);">Reset</div>` : ''}
       </div>
     </div>
@@ -8686,6 +8703,7 @@ function renderOtFiling() {
         otActionsMenu.style.display = 'none';
         if (opt.dataset.action === 'manage-dates') openOtManageDatesModal();
         if (opt.dataset.action === 'download-report') downloadOtFilingReport();
+        if (opt.dataset.action === 'audit-trail') openOtAuditTrail();
         if (opt.dataset.action === 'reset') resetOtFiling();
       });
     });
@@ -8774,7 +8792,11 @@ function renderOtFiling() {
     else if (st.pending != null) pill = `<span style="display:inline-block; padding:2px 9px; border-radius:999px; font-size:10.5px; background:var(--green-wash); color:var(--green);">Open · ${st.leftHours}h left</span>`;
     else pill = `<span style="display:inline-block; padding:2px 9px; border-radius:999px; font-size:10.5px; background:var(--line-soft); color:var(--ink-soft);">Open</span>`;
     const toggle = admin ? `<button type="button" class="ot-toggle-open-btn" data-date="${d}" data-open="${st.isOpen ? '1' : '0'}" style="display:block; margin:4px auto 0; font-size:10px; padding:1px 8px; border:1px solid var(--line); border-radius:999px; background:transparent; cursor:pointer; color:var(--ink-soft); font-family:inherit; text-transform:none; letter-spacing:0;">${st.isOpen ? 'Close filing' : 'Re-open filing'}</button>` : '';
-    return `<th colspan="2" style="padding:10px 8px; text-align:center; font-size:11px; font-weight:600; color:var(--ink-faint); text-transform:uppercase; letter-spacing:0.03em;">${formatOtDateHeader(d)}<div style="margin-top:4px; text-transform:none; letter-spacing:0;">${pill}</div>${toggle}</th>`;
+    const defH = otDefaultHoursFor(d);
+    const setHrs = admin
+      ? `<button type="button" class="ot-set-hours-btn" data-date="${d}" title="Hours agents plot for this date" style="display:block; margin:4px auto 0; font-size:10px; padding:1px 8px; border:1px solid var(--teal); border-radius:999px; background:transparent; cursor:pointer; color:var(--teal); font-family:inherit; text-transform:none; letter-spacing:0;">Set hours: ${defH > 0 ? defH + 'h' : 'none'} ✎</button>`
+      : (defH > 0 ? `<div style="margin-top:4px; font-size:10.5px; color:var(--teal); font-weight:700; text-transform:none; letter-spacing:0;">Plot ${defH}h</div>` : '');
+    return `<th colspan="2" style="padding:10px 8px; text-align:center; font-size:11px; font-weight:600; color:var(--ink-faint); text-transform:uppercase; letter-spacing:0.03em;">${formatOtDateHeader(d)}<div style="margin-top:4px; text-transform:none; letter-spacing:0;">${pill}</div>${toggle}${setHrs}</th>`;
   }).join('');
   const subHeaderCells = dates.map(() => `
     <th style="padding:4px 6px; text-align:center; font-size:9.5px; font-weight:600; color:var(--ink-faint); text-transform:uppercase; letter-spacing:0.02em;">No. of Hours</th>
@@ -8888,6 +8910,12 @@ function renderOtFiling() {
       // entry, an admin Unlock followed by a fresh Confirm).
       const outputVal = entry && entry.total_output != null ? entry.total_output : '—';
       const outputCell = `<td style="padding:8px; text-align:center; font-size:12.5px; color:var(--ink-soft);">${outputVal}</td>`;
+      // Admin-confirmed rows: output is greyed out and locked.
+      const outputCellConfirmed = `<td style="padding:4px; text-align:center;"><div title="Confirmed by admin - locked" style="display:inline-block; min-width:56px; padding:5px 6px; border-radius:6px; background:var(--line-soft); color:var(--ink-faint); font-size:12.5px; font-weight:600;">${outputVal} 🔒</div></td>`;
+      // Before the admin confirms, the agent (or admin) types the output freely - no approval needed.
+      const outputCellLive = (canEdit && availableForOt && hasAssumed && Number(entry.assumed_hours) > 0)
+        ? `<td style="padding:4px; text-align:center;"><input type="number" min="0" step="1" class="priolist-input ot-output-input" data-emp-id="${emp.id}" data-date="${d}" value="${entry.total_output != null ? entry.total_output : ''}" placeholder="output" style="width:64px; padding:5px 4px; text-align:center; border-radius:6px; border:1px solid var(--line); font-family:inherit; font-size:12.5px;"></td>`
+        : outputCell;
 
       // PIP employees can't file NEW/unconfirmed OT — locked out
       // entirely, shown as a plain indicator instead of any input.
@@ -8911,7 +8939,7 @@ function renderOtFiling() {
         // portal-dropdown pattern as Team Funds) instead of two inline
         // buttons — applies uniformly for every employee's row, not
         // just PIP-tagged ones.
-        const canAmendThis = (admin || isMe) && !isPip;
+        const canAmendThis = admin && !isPip;
         const canDeleteThis = canDeleteOtEntry();
         return `
           <td style="padding:4px; text-align:center;">
@@ -8920,7 +8948,7 @@ function renderOtFiling() {
               ${(canAmendThis || canDeleteThis) ? `<button type="button" class="ot-menu-trigger" data-emp-id="${emp.id}" data-date="${d}" data-can-amend="${canAmendThis ? '1' : '0'}" data-can-reopen="${admin ? '1' : '0'}" data-can-delete="${canDeleteThis ? '1' : '0'}" title="More actions" style="position:absolute; left:100%; top:50%; transform:translateY(-50%); margin-left:4px; background:none; border:1px solid var(--line); border-radius:6px; padding:1px 7px; cursor:pointer; color:var(--ink-soft); font-size:12px; line-height:1;">⋯</button>` : ''}
             </div>
           </td>
-        ` + outputCell;
+      ` + outputCellConfirmed;
       }
 
       if (!canEdit) {
@@ -8949,13 +8977,31 @@ function renderOtFiling() {
       // EMPTY — once a real number has been typed in, only Confirm and
       // Delete should be offered, not a way to undo the check-in out
       // from under an already-entered value.
-      const badge = `<button type="button" class="ot-menu-trigger" data-emp-id="${emp.id}" data-date="${d}" data-can-confirm="${hasAssumed ? '1' : '0'}" data-can-uncheck="${hasAssumed ? '0' : '1'}" data-can-delete="${canDeleteThisEntry ? '1' : '0'}" title="More actions" style="position:absolute; left:100%; top:50%; transform:translateY(-50%); margin-left:4px; background:none; border:1px solid var(--line); border-radius:6px; padding:1px 7px; cursor:pointer; color:var(--ink-soft); font-size:12px; line-height:1;">⋯</button>`;
+      const badge = (!admin && hasAssumed) ? '' : `<button type="button" class="ot-menu-trigger" data-emp-id="${emp.id}" data-date="${d}" data-can-confirm="${(admin && hasAssumed) ? '1' : '0'}" data-can-uncheck="${hasAssumed ? '0' : '1'}" data-can-delete="${canDeleteThisEntry ? '1' : '0'}" title="More actions" style="position:absolute; left:100%; top:50%; transform:translateY(-50%); margin-left:4px; background:none; border:1px solid var(--line); border-radius:6px; padding:1px 7px; cursor:pointer; color:var(--ink-soft); font-size:12px; line-height:1;">⋯</button>`;
 
       // The suggested split (Estimated Pending Leads ÷ confirmed count
       // ÷ 100) still caps what can be typed in (via the max attribute
       // below), but is no longer repeated here as text — it's already
       // shown once, live, in the banner above the table.
       const suggestedHours = suggestedHoursPerEmployeePerDate[i];
+
+      // Plotted hours are locked for agents - changes go through an OT admin.
+      if (!admin && hasAssumed && Number(entry.assumed_hours) > 0 && !confirmed) {
+        const pend = otPendingRequest(emp.id, d);
+        return `
+        <td style="padding:4px; text-align:center;">
+          <div style="position:relative; display:inline-block;">
+            <div style="display:inline-flex; flex-direction:column; align-items:center; gap:2px; min-width:52px;">
+              <span title="Locked - changes need an OT admin's approval" style="font-weight:700; font-size:13px;">${inputVal} 🔒</span>
+              ${pend
+                ? `<span style="font-size:9.5px; color:var(--teal); font-weight:600;">Asked ${pend.requested_hours != null ? pend.requested_hours + 'h' : ''}</span>`
+                : `<button type="button" class="ot-request-change-btn" data-emp-id="${emp.id}" data-date="${d}" style="font-size:9.5px; padding:1px 6px; border:1px solid var(--line); border-radius:999px; background:transparent; color:var(--ink-soft); cursor:pointer; white-space:nowrap;">Request change</button>`}
+            </div>
+            ${badge}
+          </div>
+        </td>
+      ` + outputCellLive;
+      }
 
       return `
         <td style="padding:4px; text-align:center;">
@@ -8965,7 +9011,7 @@ function renderOtFiling() {
             ${badge}
           </div>
         </td>
-      ` + outputCell;
+      ` + outputCellLive;
     }).join('');
 
     return `
@@ -9000,6 +9046,7 @@ function renderOtFiling() {
 
   el.innerHTML = `
     ${otMissedAlertHtml(false)}
+    ${otRequestsPanelHtml()}
     <div class="card" style="padding:22px;">
       <div style="background:var(--paper); color:var(--teal); border:1px solid var(--line-soft); border-radius:8px; padding:12px 16px; font-size:13px; font-weight:700; letter-spacing:0.01em; line-height:1.5; margin:0 0 16px;">
         ${topBannerText}
@@ -9096,6 +9143,13 @@ function renderOtFiling() {
   document.querySelectorAll('.ot-availability-checkbox').forEach(checkbox => {
     checkbox.addEventListener('change', () => saveOtAvailability(checkbox.dataset.empId, checkbox.dataset.date, checkbox.checked));
   });
+  document.querySelectorAll('.ot-set-hours-btn').forEach(btn => btn.addEventListener('click', () => setOtDefaultHours(btn.dataset.date)));
+  document.querySelectorAll('.ot-output-input').forEach(inp => inp.addEventListener('change', () => saveOtOutput(inp.dataset.empId, inp.dataset.date, inp.value)));
+  document.querySelectorAll('.ot-request-change-btn').forEach(btn => {
+    btn.addEventListener('click', () => openOtChangeRequestModal(btn.dataset.empId, btn.dataset.date));
+  });
+  document.querySelectorAll('.ot-req-approve').forEach(b => b.addEventListener('click', () => approveOtChangeRequest(b.dataset.id)));
+  document.querySelectorAll('.ot-req-reject').forEach(b => b.addEventListener('click', () => rejectOtChangeRequest(b.dataset.id)));
   document.querySelectorAll('.ot-hours-input').forEach(input => {
     input.addEventListener('change', () => saveOtHours(input.dataset.empId, input.dataset.date, input.value));
   });
@@ -9128,7 +9182,7 @@ function showOtMenu(triggerBtn) {
   const canReopen = triggerBtn.dataset.canReopen === '1';
 
   const items = [];
-  if (canConfirm) items.push({ action: 'confirm', label: 'Confirm' });
+  if (canConfirm) items.push({ action: 'confirm', label: 'Confirm output' });
   if (canAmend) items.push({ action: 'amend', label: 'Amend' });
   if (canReopen) items.push({ action: 'reopen', label: 'Re-open for editing' });
   if (canUncheck) items.push({ action: 'uncheck', label: 'Remove OT availability', danger: true });
@@ -9204,11 +9258,205 @@ function otRegisterOutsideClick() {
 // looks "unconfirmed" to anyone else viewing the table. Available to
 // the row's owner AND admins, identically — everyone sees "Amend", not
 // a different label per role.
+// ---- Plotted-hours approval + audit trail -------------------------------
+function otDefaultHoursFor(filingDate) {
+  const rec = (state.otFilingDates || []).find(r => r.filing_date === filingDate);
+  return rec && Number(rec.default_hours) > 0 ? Number(rec.default_hours) : 0;
+}
+async function setOtDefaultHours(filingDate) {
+  if (!isOtAdmin()) return;
+  const cur = otDefaultHoursFor(filingDate);
+  const raw = prompt(`How many hours can agents plot for ${formatPrettyDate(filingDate)}?\n(Leave blank for no set number. Agents can ask for a different number, and you approve it.)`, cur > 0 ? String(cur) : '');
+  if (raw === null) return;
+  const val = raw.trim() === '' ? null : parseFloat(raw);
+  if (val !== null && (isNaN(val) || val < 0)) { showToast('Enter a valid number of hours.', true); return; }
+  const { error } = await writeOtFilingDateTotals(filingDate, { default_hours: val });
+  if (error) { console.error(error); showToast(/default_hours/i.test(error.message || '') ? 'Needs setup — run the OT SQL file in Supabase first.' : 'Could not save the hours.', true); return; }
+  // Move everyone still sitting on the old number to the new one?
+  if (val !== null && cur > 0 && val !== cur) {
+    const same = state.otHoursEntries.filter(e => e.filing_date === filingDate && !e.confirmed && Number(e.assumed_hours) === cur);
+    if (same.length && confirm(`${same.length} agent${same.length === 1 ? ' is' : 's are'} plotted at ${cur}h. Change them to ${val}h too?`)) {
+      const { error: e2 } = await sb.from('ot_hours_entries').update({ assumed_hours: val, updated_at: new Date().toISOString() }).in('id', same.map(e => e.id));
+      if (e2) { console.error(e2); showToast('Could not update everyone.', true); }
+    }
+  }
+  showToast('Hours for this date saved.');
+  await Promise.all([loadOtFilingDates(), loadOtHoursEntries()]);
+  renderOtFiling();
+}
+async function saveOtOutput(employeeId, filingDate, rawValue) {
+  if (!isOtAdmin() && employeeId !== state.profile.employee_id) { showToast('You can only add your own output.', true); renderOtFiling(); return; }
+  const entry = getOtEntry(employeeId, filingDate);
+  if (!entry) { renderOtFiling(); return; }
+  if (entry.confirmed) { showToast('This was confirmed by an admin and is locked.', true); renderOtFiling(); return; }
+  const v = rawValue === '' ? null : parseFloat(rawValue);
+  if (v !== null && (isNaN(v) || v < 0)) { showToast('Enter a valid, non-negative number.', true); renderOtFiling(); return; }
+  const { error } = await sb.from('ot_hours_entries').update({ total_output: v, updated_at: new Date().toISOString() }).eq('id', entry.id);
+  if (error) { console.error(error); showToast(/OT_ENTRY_CONFIRMED/.test(error.message || '') ? 'This was confirmed by an admin and is locked.' : 'Could not save the output.', true); }
+  else showToast(v === null ? 'Output cleared.' : 'Output saved.');
+  await loadOtHoursEntries();
+  renderOtFiling();
+}
+function otPendingRequest(employeeId, filingDate) {
+  return (state.otChangeRequests || []).find(r => r.status === 'pending' && r.employee_id === employeeId && String(r.filing_date).slice(0, 10) === filingDate) || null;
+}
+// Tell Kristina when another OT admin moves someone's plotted hours.
+function otNotifyAdminChange(employeeId, filingDate, oldH, newH) {
+  if (!isOtAdmin() || (oldH != null ? Number(oldH) : 0) === (newH != null ? Number(newH) : 0)) return;
+  const emp = state.employees.find(e => e.id === employeeId);
+  pushOtFilingNotification(`${state.profile.display_name} changed ${emp ? emp.display_name : 'someone'}'s OT hours for ${formatPrettyDate(filingDate)}: ${oldH != null ? oldH + 'h' : 'blank'} → ${newH != null ? newH + 'h' : 'removed'}.`);
+}
+function otRequestsPanelHtml() {
+  const reqs = state.otChangeRequests || [];
+  const nameOf = (id) => { const e = state.employees.find(x => x.id === id); return e ? e.display_name : 'Someone'; };
+  if (isOtAdmin()) {
+    const pending = reqs.filter(r => r.status === 'pending').sort((a, b) => String(a.requested_at).localeCompare(String(b.requested_at)));
+    const openDates = new Set((state.otFilingDates || []).map(x => x.filing_date));
+    const waitingByDate = {};
+    (state.otHoursEntries || []).forEach(e => { if (!e.confirmed && e.available_for_ot && e.total_output != null && openDates.has(e.filing_date)) waitingByDate[e.filing_date] = (waitingByDate[e.filing_date] || 0) + 1; });
+    const waitKeys = Object.keys(waitingByDate).sort();
+    const waitHtml = waitKeys.length ? `<div class="card" style="padding:12px 18px; margin:0 0 16px; font-size:13px;">✅ Output waiting for your confirmation: ${waitKeys.map(k => `<strong>${escapeHtml(formatPrettyDate(k))}</strong> (${waitingByDate[k]})`).join(', ')} — use ⋯ → <em>Confirm output</em> on each row.</div>` : '';
+    if (!pending.length) return waitHtml;
+    return waitHtml + `
+      <div class="card" style="padding:16px 18px; margin:0 0 16px; border:1px solid var(--teal);">
+        <div style="font-weight:700; font-size:14px; margin:0 0 10px;">🔔 OT hour change requests (${pending.length})</div>
+        ${pending.map(r => `
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:8px 0; border-top:1px solid var(--line-soft);">
+            <div style="flex:1; min-width:240px; font-size:13px; line-height:1.45;">
+              <strong>${escapeHtml(nameOf(r.employee_id))}</strong> · ${escapeHtml(formatPrettyDate(String(r.filing_date).slice(0, 10)))}:
+              ${r.current_hours != null ? r.current_hours + 'h' : 'blank'} → <strong>${Number(r.requested_hours) > 0 ? r.requested_hours + 'h' : 'take OT off'}</strong>
+              <div class="faint" style="font-size:12px;">“${escapeHtml(r.reason || '')}” — ${escapeHtml(new Date(r.requested_at).toLocaleString('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</div>
+            </div>
+            <button class="btn btn-primary btn-sm ot-req-approve" data-id="${r.id}">Approve</button>
+            <button class="btn btn-ghost btn-sm ot-req-reject" data-id="${r.id}">Reject</button>
+          </div>`).join('')}
+      </div>`;
+  }
+  const meId = state.profile && state.profile.employee_id;
+  const cutoff = Date.now() - 3 * 86400000;
+  const mine = reqs.filter(r => r.employee_id === meId && r.status !== 'pending' && r.decided_at && new Date(r.decided_at).getTime() > cutoff);
+  if (!mine.length) return '';
+  return `<div class="card" style="padding:12px 16px; margin:0 0 16px; font-size:13px;">${mine.map(r => `Your request for <strong>${escapeHtml(formatPrettyDate(String(r.filing_date).slice(0, 10)))}</strong> (${r.current_hours != null ? r.current_hours + 'h' : 'blank'} → ${Number(r.requested_hours) > 0 ? r.requested_hours + 'h' : 'take OT off'}) was <strong style="color:${r.status === 'approved' ? 'var(--teal)' : 'var(--coral)'};">${r.status}</strong>${r.decision_note ? ' — ' + escapeHtml(r.decision_note) : ''}.`).join('<br>')}</div>`;
+}
+function openOtChangeRequestModal(employeeId, filingDate) {
+  const entry = getOtEntry(employeeId, filingDate);
+  if (!entry) return;
+  if (state.otChangeRequestsErr) { showToast('Needs setup — run the OT audit SQL file in Supabase first.', true); return; }
+  if (otPendingRequest(employeeId, filingDate)) { showToast('You already have a pending request for this date.', true); return; }
+  const cur = entry.assumed_hours != null ? Number(entry.assumed_hours) : 0;
+  openModal('Request OT hours change', `
+    <p class="muted" style="font-size:12.5px; margin:0 0 12px;">Your plotted hours for ${escapeHtml(formatPrettyDate(filingDate))} are <strong>${cur}h</strong>. Changes need an OT admin's approval.</p>
+    <form id="ot-req-form" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="field"><label for="ot-req-hours">New hours (0 = take my OT off)</label>
+        <input type="number" id="ot-req-hours" min="0" step="1" required style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;"></div>
+      <div class="field"><label for="ot-req-reason">Reason (optional)</label>
+        <textarea id="ot-req-reason" rows="3" placeholder="Why do you need to change it?" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;"></textarea></div>
+      <button type="submit" class="btn btn-primary" style="justify-content:center;">Send request</button>
+    </form>`);
+  document.getElementById('ot-req-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nh = parseFloat(document.getElementById('ot-req-hours').value);
+    const reason = document.getElementById('ot-req-reason').value.trim();
+    if (isNaN(nh) || nh < 0) { showToast('Enter a valid number of hours.', true); return; }
+    if (nh === cur) { showToast('That is the same as your current hours.', true); return; }
+    const { error } = await sb.from('ot_change_requests').insert({
+      employee_id: employeeId, filing_date: filingDate, current_hours: cur, requested_hours: nh, reason: reason || null,
+      requested_by: state.profile.display_name,
+    });
+    if (error) { console.error(error); showToast(error.code === '23505' ? 'You already have a pending request for this date.' : 'Could not send the request.', true); return; }
+    closeModal();
+    showToast('Request sent to the OT admins.');
+    const emp = state.employees.find(x => x.id === employeeId);
+    pushOtFilingNotification(`${emp ? emp.display_name : 'Someone'} asked to change OT hours for ${formatPrettyDate(filingDate)}: ${cur}h → ${nh}h. ${reason ? 'Reason: ' + reason : 'No reason given.'}`);
+    await loadOtChangeRequests();
+    renderOtFiling();
+  });
+}
+async function approveOtChangeRequest(id) {
+  if (!isOtAdmin()) return;
+  const r = (state.otChangeRequests || []).find(x => x.id === id);
+  if (!r) return;
+  const date = String(r.filing_date).slice(0, 10);
+  const entry = getOtEntry(r.employee_id, date);
+  if (!entry) { showToast('That entry no longer exists.', true); return; }
+  if (entry.confirmed) { showToast('That entry is already confirmed. Re-open it first.', true); return; }
+  const nh = Number(r.requested_hours) || 0;
+  if (nh > 0) {
+    const st = otFilingStatus(date, r.employee_id);
+    if (nh > Number(entry.assumed_hours || 0) && st.pending != null && nh > st.leftHours + 0.0001) {
+      if (!confirm(`Only ${st.leftHours} hr of pending leads are left. Approve ${nh}h anyway?`)) return;
+    }
+    const { error } = await sb.from('ot_hours_entries').update({ assumed_hours: nh, updated_at: new Date().toISOString() }).eq('id', entry.id);
+    if (error) { console.error(error); showToast('Could not apply the change.', true); return; }
+  } else {
+    const { error } = await sb.from('ot_hours_entries').delete().eq('id', entry.id);
+    if (error) { console.error(error); showToast('Could not apply the change.', true); return; }
+  }
+  await sb.from('ot_change_requests').update({ status: 'approved', decided_by: state.profile.display_name, decided_at: new Date().toISOString() }).eq('id', id);
+  showToast('Approved and applied.');
+  const emp = state.employees.find(x => x.id === r.employee_id);
+  otNotifyAdminChange(r.employee_id, date, r.current_hours, nh > 0 ? nh : null);
+  await Promise.all([loadOtHoursEntries(), loadOtChangeRequests()]);
+  renderOtFiling();
+}
+async function rejectOtChangeRequest(id) {
+  if (!isOtAdmin()) return;
+  const note = prompt('Reason for rejecting (optional):', '');
+  if (note === null) return;
+  const { error } = await sb.from('ot_change_requests').update({ status: 'rejected', decided_by: state.profile.display_name, decided_at: new Date().toISOString(), decision_note: note.trim() || null }).eq('id', id);
+  if (error) { console.error(error); showToast('Could not reject.', true); return; }
+  showToast('Request rejected.');
+  await loadOtChangeRequests();
+  renderOtFiling();
+}
+async function openOtAuditTrail() {
+  if (!isOtAdmin()) return;
+  openModal('OT audit trail', '<div class="loading-row">Loading…</div>', { width: '980px' });
+  const { data, error } = await sb.from('ot_audit_log').select('*').order('at', { ascending: false }).limit(1000);
+  if (error) { document.getElementById('modal-body') ? null : null; showToast(/does not exist|schema cache/i.test(error.message || '') ? 'Needs setup — run the OT audit SQL file in Supabase first.' : 'Could not load the audit trail.', true); closeModal(); return; }
+  const rows = data || [];
+  const when = (t) => new Date(t).toLocaleString('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const change = (r) => {
+    const h = (r.old_hours != null || r.new_hours != null) ? `${r.old_hours != null ? r.old_hours + 'h' : '—'} → ${r.new_hours != null ? r.new_hours + 'h' : '—'}` : '';
+    const o = (r.old_output != null || r.new_output != null) ? `output ${r.old_output != null ? r.old_output : '—'} → ${r.new_output != null ? r.new_output : '—'}` : '';
+    return [h, o, r.note ? escapeHtml(r.note) : ''].filter(Boolean).join(' · ');
+  };
+  const actions = [...new Set(rows.map(r => r.action))].sort();
+  const html = `
+    <div style="display:flex; gap:8px; margin:0 0 10px; flex-wrap:wrap;">
+      <input id="ot-aud-q" placeholder="Search name or person…" style="flex:1; min-width:180px; padding:7px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit; font-size:12.5px;">
+      <select id="ot-aud-a" style="padding:7px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit; font-size:12.5px;"><option value="">All actions</option>${actions.map(a => `<option>${escapeHtml(a)}</option>`).join('')}</select>
+      <button class="btn btn-ghost btn-sm" id="ot-aud-csv">Download CSV</button>
+    </div>
+    <div style="max-height:62vh; overflow:auto; border:1px solid var(--line-soft); border-radius:8px;">
+      <table style="border-collapse:collapse; width:100%; font-size:12.5px;">
+        <thead><tr style="position:sticky; top:0; background:var(--paper-raised); font-size:10.5px; text-transform:uppercase; color:var(--ink-faint); text-align:left;"><th style="padding:6px 8px;">When (PHT)</th><th>Who</th><th>Action</th><th>Agent</th><th>OT date</th><th>Change</th></tr></thead>
+        <tbody id="ot-aud-body"></tbody>
+      </table>
+    </div>
+    <p class="faint" style="font-size:11px; margin:8px 0 0;">Shows the latest ${rows.length} changes. Every change to filed hours, confirmations, amendments, dates and requests is recorded automatically.</p>`;
+  openModal('OT audit trail', html, { width: '980px' });
+  const paint = () => {
+    const q = document.getElementById('ot-aud-q').value.trim().toLowerCase();
+    const a = document.getElementById('ot-aud-a').value;
+    const f = rows.filter(r => (!a || r.action === a) && (!q || ((r.actor || '') + ' ' + (r.employee_name || '')).toLowerCase().includes(q)));
+    document.getElementById('ot-aud-body').innerHTML = f.map(r => `<tr style="border-top:1px solid var(--line-soft);"><td style="padding:6px 8px; white-space:nowrap;">${escapeHtml(when(r.at))}</td><td>${escapeHtml(r.actor || '')}</td><td style="font-weight:600;">${escapeHtml(r.action)}</td><td>${escapeHtml(r.employee_name || '')}</td><td style="white-space:nowrap;">${r.filing_date ? escapeHtml(formatPrettyDate(String(r.filing_date).slice(0, 10))) : ''}</td><td>${change(r)}</td></tr>`).join('') || '<tr><td colspan="6" style="padding:14px; text-align:center;" class="faint">No changes found.</td></tr>';
+  };
+  paint();
+  document.getElementById('ot-aud-q').addEventListener('input', paint);
+  document.getElementById('ot-aud-a').addEventListener('change', paint);
+  document.getElementById('ot-aud-csv').addEventListener('click', () => {
+    const esc = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+    const csv = ['When (PHT),Who,Action,Agent,OT date,Old hours,New hours,Old output,New output,Note'].concat(rows.map(r => [when(r.at), r.actor, r.action, r.employee_name, r.filing_date, r.old_hours, r.new_hours, r.old_output, r.new_output, r.note].map(esc).join(','))).join('\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'ot-audit-trail.csv'; a.click();
+  });
+}
+
 function openOtAmendModal(employeeId, filingDate) {
   const entry = getOtEntry(employeeId, filingDate);
   if (!entry) return;
   const isOwner = employeeId === state.profile.employee_id;
-  if (!isOtAdmin() && !isOwner) { showToast('You can only amend your own OT entry.', true); return; }
+  if (!isOtAdmin()) { showToast('Only an OT admin can amend a confirmed entry.', true); return; }
   const empForPipCheck = state.employees.find(e => e.id === employeeId);
   if (empForPipCheck && empForPipCheck.is_pip) { showToast('This employee is on PIP and cannot have OT entries amended.', true); return; }
 
@@ -9248,7 +9496,7 @@ function openOtAmendModal(employeeId, filingDate) {
     const { error } = await sb.from('ot_hours_entries').update({
       actual_hours: newHours,
       total_output: newOutput,
-      assumed_hours: newHours, // keeps the pre-shift field consistent with the amended actual value
+      ...(isOtAdmin() ? { assumed_hours: newHours } : {}), // only OT admins can move the plotted (filed) hours
       updated_at: new Date().toISOString(),
     }).eq('employee_id', employeeId).eq('filing_date', filingDate);
 
@@ -9533,6 +9781,9 @@ async function saveOtAvailability(employeeId, filingDate, checked) {
     available_for_ot: true,
     updated_at: new Date().toISOString(),
   };
+  // If the admin set a number of hours for this date, plot it automatically.
+  const setHrs = otDefaultHoursFor(filingDate);
+  if (setHrs > 0 && !(existing && Number(existing.assumed_hours) > 0)) payload.assumed_hours = setHrs;
   // Remember WHEN they first filed so the list can be ordered first-come.
   if (!existing || !existing.filed_at) payload.filed_at = new Date().toISOString();
 
@@ -9575,6 +9826,11 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
     renderOtFiling();
     return;
   }
+  if (!isOtAdmin() && Number(existingCheck.assumed_hours) > 0) {
+    showToast('Your plotted hours are locked. Use "Request change" so an OT admin can approve it.', true);
+    renderOtFiling();
+    return;
+  }
 
   const hours = rawValue === '' ? null : parseFloat(rawValue);
   if (hours !== null && (isNaN(hours) || hours < 0)) {
@@ -9587,7 +9843,13 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
 
   // Capacity rules (first filed, first to render). Lowering or clearing
   // hours is always allowed so the pool can free up for others.
-  if (hours !== null && hours > 0) {
+  const setNum = otDefaultHoursFor(filingDate);
+  if (!isOtAdmin() && setNum > 0 && hours !== null && hours !== setNum) {
+    renderOtFiling();
+    openOtChangeRequestModal(employeeId, filingDate);
+    return;
+  }
+  if (hours !== null && hours > 0 && !(setNum > 0 && hours === setNum)) {
     const st = otFilingStatus(filingDate, employeeId);
     const currentlyFiled = existing && existing.assumed_hours != null ? Number(existing.assumed_hours) : 0;
     const increasing = hours > currentlyFiled;
@@ -9620,7 +9882,8 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
   if (hours === null) {
     if (existing) {
       const { error: deleteErr } = await sb.from('ot_hours_entries').delete().eq('id', existing.id);
-      if (deleteErr) { showToast('Could not clear the entry.', true); return; }
+      if (deleteErr) { showToast(/OT_HOURS_LOCKED/.test(deleteErr.message || '') ? 'Your plotted hours are locked. Use "Request change".' : 'Could not clear the entry.', true); await loadOtHoursEntries(); renderOtFiling(); return; }
+      otNotifyAdminChange(employeeId, filingDate, existing.assumed_hours, null);
     }
     await loadOtHoursEntries();
     renderOtFiling();
@@ -9643,7 +9906,8 @@ async function saveOtHours(employeeId, filingDate, rawValue) {
   };
 
   const { error } = await sb.from('ot_hours_entries').upsert(payload, { onConflict: 'employee_id,filing_date' });
-  if (error) { showToast('Could not save OT hours.', true); return; }
+  if (error) { showToast(/OT_HOURS_LOCKED/.test(error.message || '') ? 'Your plotted hours are locked. Use "Request change".' : 'Could not save OT hours.', true); await loadOtHoursEntries(); renderOtFiling(); return; }
+  otNotifyAdminChange(employeeId, filingDate, existing ? existing.assumed_hours : null, hours);
 
   await loadOtHoursEntries();
   renderOtFiling();
@@ -9659,25 +9923,21 @@ function openOtConfirmModal(employeeId, filingDate) {
     return;
   }
 
-  if (!isOtAdmin() && employeeId !== state.profile.employee_id) {
-    showToast('You can only confirm your own OT hours.', true);
-    return;
-  }
-  if (emp && emp.is_pip) {
-    showToast('This employee is on PIP and cannot confirm OT hours.', true);
+  if (!isOtAdmin()) {
+    showToast('Only an OT admin can confirm the output. Type your output in the box and an admin will confirm it.', true);
     return;
   }
 
   const formHtml = `
-    <p class="muted" style="font-size:12.5px; margin:0 0 14px;">You logged <strong>${entry.assumed_hours}</strong> assumed OT hour(s) for ${escapeHtml(emp.display_name)} on ${formatPrettyDate(filingDate)}. Confirm your actual time worked and total output below.</p>
+    <p class="muted" style="font-size:12.5px; margin:0 0 14px;">${escapeHtml(emp.display_name)} filed <strong>${entry.assumed_hours}</strong> OT hour(s) for ${formatPrettyDate(filingDate)}. Confirming locks the hours and output for good - the agent can no longer change them.</p>
     <form id="ot-confirm-form" style="display:flex; flex-direction:column; gap:14px;">
       <div class="field">
         <label for="ot-actual-hours">Actual time worked (hours)</label>
-        <input type="number" id="ot-actual-hours" min="0" step="0.01" required value="${entry.assumed_hours}" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
+        <input type="number" id="ot-actual-hours" min="0" step="0.01" required value="${entry.total_output != null ? Math.min(Number(entry.assumed_hours), round2(Number(entry.total_output) / 100)) : entry.assumed_hours}" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
       </div>
       <div class="field">
         <label for="ot-total-output">Total output</label>
-        <input type="number" id="ot-total-output" min="0" step="1" required placeholder="Enter the total output" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
+        <input type="number" id="ot-total-output" min="0" step="1" required value="${entry.total_output != null ? entry.total_output : ''}" placeholder="Enter the total output" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
         <p class="faint" style="font-size:11px; margin:4px 0 0;">Type your real total. Your hours can't be more than the output supports (100 output = 1 hr, e.g. 150 = up to 1.5 hr) or more than the hours you filed.</p>
       </div>
       <button type="submit" class="btn btn-primary" style="justify-content:center;">Confirm</button>
@@ -9741,6 +10001,10 @@ function openOtManageDatesModal() {
         <label for="ot-new-date">Add a filing date</label>
         <input type="date" id="ot-new-date" required style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
       </div>
+      <div class="field" style="width:130px; margin:0;">
+        <label for="ot-new-hours">Hours to plot</label>
+        <input type="number" id="ot-new-hours" min="0" step="1" placeholder="e.g. 8" style="width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); font-family:inherit;">
+      </div>
       <button type="submit" class="btn btn-primary" style="padding:9px 16px;">Add</button>
     </form>
   `;
@@ -9757,7 +10021,11 @@ async function addOtFilingDate(e) {
   const filing_date = document.getElementById('ot-new-date').value;
   if (!filing_date) return;
 
-  const { error } = await sb.from('ot_filing_dates').insert({ filing_date });
+  const hrsRaw = document.getElementById('ot-new-hours') ? document.getElementById('ot-new-hours').value : '';
+  const row = { filing_date };
+  if (hrsRaw !== '' && !isNaN(parseFloat(hrsRaw))) row.default_hours = parseFloat(hrsRaw);
+  let { error } = await sb.from('ot_filing_dates').insert(row);
+  if (error && /default_hours/i.test(error.message || '')) { delete row.default_hours; ({ error } = await sb.from('ot_filing_dates').insert(row)); }
   if (error) {
     showToast(error.code === '23505' ? 'That date is already open for filing.' : 'Could not add the date.', true);
     return;
@@ -11097,7 +11365,7 @@ function renderTfBell() {
 function renderOtFilingBell() {
   const slot = document.getElementById('ot-filing-bell');
   if (!slot) return;
-  if (!state.profile || !isAdmin()) { slot.innerHTML = ''; return; }
+  if (!state.profile || !isOtAdmin()) { slot.innerHTML = ''; return; }
   const unread = unreadNotifCount('ot_filing');
   slot.innerHTML = `
     <button id="btn-ot-filing-notif" title="OT Filing notifications" style="
