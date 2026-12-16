@@ -2058,7 +2058,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-17-ips-manual-po-1';
+const APP_VERSION = '2026-12-17-ips-manual-po-2';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -2837,6 +2837,7 @@ async function computePeerReviewSumsSinceBoundary() {
     .select('claimed_by, total_records, updated_at', { count: 'exact' })
     .or(`updated_at.gte.${boundaryTimestamp.toISOString()},updated_at.is.null`)
     .not('claimed_by', 'is', null)
+    .neq('status', 'Active') // only files the reviewer has actually finished - a claimed, still-in-progress file stays 'Active'
     .range(0, PAGE_SIZE - 1);
 
   if (firstErr) {
@@ -2856,6 +2857,7 @@ async function computePeerReviewSumsSinceBoundary() {
           sbQaReview.from('review_batches').select('claimed_by, total_records, updated_at')
             .or(`updated_at.gte.${boundaryTimestamp.toISOString()},updated_at.is.null`)
             .not('claimed_by', 'is', null)
+            .neq('status', 'Active')
             .range(start, start + PAGE_SIZE - 1)
         );
       }
@@ -14153,7 +14155,8 @@ async function catchUpYesterdayPeerReview(todayWorkDay) {
     .select('claimed_by, total_records')
     .gte('updated_at', yesterdayBoundaryTimestamp.toISOString())
     .lt('updated_at', todayBoundaryTimestamp.toISOString())
-    .not('claimed_by', 'is', null);
+    .not('claimed_by', 'is', null)
+    .neq('status', 'Active');
   if (error) {
     if (!/relation .* does not exist/i.test(error.message || '')) console.error('Peer Review yesterday catch-up query failed:', error);
     return;
