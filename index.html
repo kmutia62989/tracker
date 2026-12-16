@@ -2058,7 +2058,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-06-ot-audit-5';
+const APP_VERSION = '2026-12-17-ips-manual-po-1';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -13912,16 +13912,18 @@ async function syncMdTaskFromClaimRecords(counts) {
       return emp ? emp.id : null;
     }).filter(Boolean))];
     const { data: currentRows, error: currentErr } = employeeIds.length
-      ? await sb.from('ips_daily_entries').select('employee_id, md_value').eq('entry_date', todayWorkDay).in('employee_id', employeeIds)
+      ? await sb.from('ips_daily_entries').select('employee_id, md_value, md_manual').eq('entry_date', todayWorkDay).in('employee_id', employeeIds)
       : { data: [], error: null };
     if (currentErr) { console.error('MD Task sync: could not verify current values:', currentErr); return; }
     const currentByEmployeeId = new Map((currentRows || []).map(r => [r.employee_id, r.md_value]));
+    const manualIds = new Set((currentRows || []).filter(r => r.md_manual).map(r => r.employee_id));
 
     const updates = [];
     const unmatchedNames = new Set();
     counts.forEach((count, firstNameLower) => {
       const emp = findEmployeeByFirstName(firstNameLower);
       if (!emp) { unmatchedNames.add(firstNameLower); return; }
+      if (manualIds.has(emp.id)) return; // Kristina corrected this by hand - the sync must not overwrite it
       const existingValue = currentByEmployeeId.has(emp.id) ? currentByEmployeeId.get(emp.id) : null;
       // Skip entirely if the current value is already correct — avoids
       // an unnecessary write (and the resulting realtime echo/
@@ -14004,15 +14006,17 @@ async function catchUpYesterdayMdTask(todayWorkDay) {
   }).filter(Boolean))];
   if (!employeeIds.length) return;
 
-  const { data: currentRows, error: currentErr } = await sb.from('ips_daily_entries').select('employee_id, md_value').eq('entry_date', yesterdayWorkDay).in('employee_id', employeeIds);
+  const { data: currentRows, error: currentErr } = await sb.from('ips_daily_entries').select('employee_id, md_value, md_manual').eq('entry_date', yesterdayWorkDay).in('employee_id', employeeIds);
   if (currentErr) { console.error('MD Task yesterday catch-up: could not verify current values:', currentErr); return; }
   const currentByEmployeeId = new Map((currentRows || []).map(r => [r.employee_id, r.md_value]));
+    const manualIds = new Set((currentRows || []).filter(r => r.md_manual).map(r => r.employee_id));
 
   const updates = [];
   counts.forEach((count, firstNameLower) => {
     const emp = findEmployeeByFirstName(firstNameLower);
     if (!emp) return;
-    const existingValue = currentByEmployeeId.has(emp.id) ? currentByEmployeeId.get(emp.id) : null;
+    if (manualIds.has(emp.id)) return; // Kristina corrected this by hand - the sync must not overwrite it
+      const existingValue = currentByEmployeeId.has(emp.id) ? currentByEmployeeId.get(emp.id) : null;
     if (existingValue != null && count <= existingValue) return; // already at or above this — never decrease, never write a no-op
     updates.push({ employee_id: emp.id, entry_date: yesterdayWorkDay, md_value: count, updated_by: 'completion_log sync (yesterday catch-up)', updated_at: new Date().toISOString() });
   });
@@ -14066,16 +14070,18 @@ async function syncIpsPeerReviewFromReviewBatches(sums) {
       return emp ? emp.id : null;
     }).filter(Boolean))];
     const { data: currentRows, error: currentErr } = employeeIds.length
-      ? await sb.from('ips_daily_entries').select('employee_id, peer_review_value').eq('entry_date', todayWorkDay).in('employee_id', employeeIds)
+      ? await sb.from('ips_daily_entries').select('employee_id, peer_review_value, peer_review_manual').eq('entry_date', todayWorkDay).in('employee_id', employeeIds)
       : { data: [], error: null };
     if (currentErr) { console.error('IPS Peer Review sync: could not verify current values:', currentErr); return; }
     const currentByEmployeeId = new Map((currentRows || []).map(r => [r.employee_id, r.peer_review_value]));
+    const manualIds = new Set((currentRows || []).filter(r => r.peer_review_manual).map(r => r.employee_id));
 
     const updates = [];
     const unmatchedNames = new Set();
     sums.forEach((total, firstNameLower) => {
       const emp = findEmployeeByFirstName(firstNameLower);
       if (!emp) { unmatchedNames.add(firstNameLower); return; }
+      if (manualIds.has(emp.id)) return; // Kristina corrected this by hand - the sync must not overwrite it
       const existingValue = currentByEmployeeId.has(emp.id) ? currentByEmployeeId.get(emp.id) : null;
       if (existingValue != null && existingValue === total) return; // no genuine change — skip the write
       // Safeguard: review_batches only ever gets NEW/updated rows
@@ -14168,15 +14174,17 @@ async function catchUpYesterdayPeerReview(todayWorkDay) {
   }).filter(Boolean))];
   if (!employeeIds.length) return;
 
-  const { data: currentRows, error: currentErr } = await sb.from('ips_daily_entries').select('employee_id, peer_review_value').eq('entry_date', yesterdayWorkDay).in('employee_id', employeeIds);
+  const { data: currentRows, error: currentErr } = await sb.from('ips_daily_entries').select('employee_id, peer_review_value, peer_review_manual').eq('entry_date', yesterdayWorkDay).in('employee_id', employeeIds);
   if (currentErr) { console.error('Peer Review yesterday catch-up: could not verify current values:', currentErr); return; }
   const currentByEmployeeId = new Map((currentRows || []).map(r => [r.employee_id, r.peer_review_value]));
+    const manualIds = new Set((currentRows || []).filter(r => r.peer_review_manual).map(r => r.employee_id));
 
   const updates = [];
   sums.forEach((total, firstNameLower) => {
     const emp = findEmployeeByFirstName(firstNameLower);
     if (!emp) return;
-    const existingValue = currentByEmployeeId.has(emp.id) ? currentByEmployeeId.get(emp.id) : null;
+    if (manualIds.has(emp.id)) return; // Kristina corrected this by hand - the sync must not overwrite it
+      const existingValue = currentByEmployeeId.has(emp.id) ? currentByEmployeeId.get(emp.id) : null;
     if (existingValue != null && total <= existingValue) return; // already at or above this — never decrease, never write a no-op
     updates.push({ employee_id: emp.id, entry_date: yesterdayWorkDay, peer_review_value: total, updated_by: 'review_batches sync (yesterday catch-up)', updated_at: new Date().toISOString() });
   });
@@ -14880,13 +14888,20 @@ function renderIpsTables() {
         const rightPad = isTrioMember ? 0 : (tightLeft ? 10 : 6);
         const cellPad = `padding:4px ${rightPad}px 4px ${leftPad}px;`;
         const cellPadLocked = `padding:8px ${rightPad}px 8px ${leftPad}px;`;
-        // MD Task and Peer Review are both auto-populated from the
-        // external QA-review project and are now completely
-        // uneditable, for everyone — no exceptions, not even Jeinna
-        // (MD Task) or admins (Peer Review), who previously had
-        // manual-correction access. Always a plain read-only value.
+        // MD Task and Peer Review are auto-filled from the review system.
+        // Only Kristina can correct them by hand (for glitches) - any day up
+        // to today. A hand-edited number is flagged so the auto-fill never
+        // overwrites it. Clearing the box hands the day back to auto-fill.
         if (field === 'md_value' || field === 'peer_review_value') {
-          return `<td style="${cellPadLocked} text-align:center; color:var(--ink-soft);" title="Auto-filled — not manually editable">${val !== '' ? val : '—'}</td>`;
+          const manualFlag = field === 'md_value' ? !!(e && e.md_manual) : !!(e && e.peer_review_manual);
+          const mark = manualFlag ? ' <span title="Corrected by Kristina" style="font-size:10px; color:var(--ink-faint);">✎</span>' : '';
+          if (canResolveIpsQaDisputes() && day <= isoDate(new Date())) {
+            return `<td style="${cellPad} text-align:center;">
+              <input type="number" min="0" step="1" class="ips-daily-input" data-emp-id="${emp.id}" data-date="${day}" data-field="${field}" value="${val}" title="Type the correct number. Clear the box to go back to auto-fill."
+                style="width:78px; padding:6px; text-align:center; border-radius:6px; border:1px solid ${manualFlag ? 'var(--teal)' : 'var(--line)'}; font-family:inherit; font-size:12.5px; background:var(--paper); box-sizing:border-box;">
+            </td>`;
+          }
+          return `<td style="${cellPadLocked} text-align:center; color:var(--ink-soft);" title="${manualFlag ? 'Corrected by Kristina' : 'Auto-filled - not manually editable'}">${val !== '' ? val : '—'}${mark}</td>`;
         }
         // Errors is editable AT ANY TIME — future, today, or any past
         // day — for the same people who could already edit it (the
@@ -16424,8 +16439,8 @@ async function saveIpsDailyEntry(input) {
 
   if (!canEditIpsRow(employeeId)) { showToast('You can only edit your own entries.', true); renderIpsTables(); return; }
   if (!ipsConfirmIfEditingOthers(employeeId)) { renderIpsTables(); return; }
-  if (field === 'md_value' || field === 'peer_review_value') {
-    showToast('This field is auto-filled and is no longer manually editable.', true);
+  if ((field === 'md_value' || field === 'peer_review_value') && !canResolveIpsQaDisputes()) {
+    showToast('This field is auto-filled. Only Kristina can correct it.', true);
     renderIpsTables();
     return;
   }
@@ -16438,9 +16453,12 @@ async function saveIpsDailyEntry(input) {
   // (a race guard: two quick edits in a row each carry only their own field).
   const payload = { employee_id: employeeId, entry_date: dateIso, updated_by: state.profile.display_name, updated_at: new Date().toISOString() };
   payload[field] = value;
+  // A typed number pins the day (auto-fill leaves it alone); clearing it releases the day to auto-fill.
+  if (field === 'md_value') payload.md_manual = value !== null;
+  if (field === 'peer_review_value') payload.peer_review_manual = value !== null;
 
   const { error } = await sb.from('ips_daily_entries').upsert(payload, { onConflict: 'employee_id,entry_date' });
-  if (error) { console.error(error); showToast(ipsSaveErrorMsg(error), true); return; }
+  if (error) { console.error(error); showToast(/md_manual|peer_review_manual/.test(error.message || '') ? 'Needs setup — run the IPS SQL file in Supabase first.' : ipsSaveErrorMsg(error), true); return; }
   await loadIpsData();
   renderIpsTables();
 }
