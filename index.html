@@ -982,6 +982,7 @@ const state = {
   employees: [],          // all employee rows
   leaveEntries: [],        // all leave entries (loaded for the visible range)
   payrollConfirmations: [], // payroll receipt confirmations
+  payrollOpenOverrides: [], // halves Kristina opened early (pay arrived before the 5th / 20th)
   payrollPeriodYear: new Date().getFullYear(),
   payrollPeriodMonth: new Date().getMonth() + 1, // 1-12
   priolistEntries: [],    // PrioList rows
@@ -2058,7 +2059,7 @@ function renderCurrentView() {
 // has to remember to hard-refresh. Uses a tiny Supabase table
 // (app_version: key text primary key, value text) so it works across
 // every browser without needing a server push.
-const APP_VERSION = '2026-12-17-ips-manual-po-2';
+const APP_VERSION = '2026-12-18-payroll-early-1';
 
 async function checkAppVersionAndReloadIfStale() {
   try {
@@ -3013,6 +3014,10 @@ async function loadPayrollConfirmations() {
   const { data, error } = await sb.from('payroll_confirmations').select('*');
   if (error) { showToast('Could not load payroll confirmations.', true); return; }
   state.payrollConfirmations = data || [];
+  try {
+    const ov = await sb.from('payroll_open_overrides').select('*');
+    state.payrollOpenOverrides = ov.error ? [] : (ov.data || []);
+  } catch (e) { state.payrollOpenOverrides = []; }
 }
 
 async function loadEmployees() {
@@ -6498,8 +6503,11 @@ function payrollWindow(year, month, half) {
     due: `${year}-${pad(month)}-${pad(half === 1 ? 15 : Math.min(30, lastDay))}`,
   };
 }
+function payrollOverrideFor(year, month, half) {
+  return (state.payrollOpenOverrides || []).find(o => o.period_year === year && o.period_month === month && o.period_half === half) || null;
+}
 function payrollIsOpen(year, month, half) {
-  return isoDate(new Date()) >= payrollWindow(year, month, half).opens;
+  return isoDate(new Date()) >= payrollWindow(year, month, half).opens || !!payrollOverrideFor(year, month, half);
 }
 function payrollOpensLabel(year, month, half) {
   const w = payrollWindow(year, month, half);
@@ -6554,6 +6562,36 @@ function payrollOverdueAlertHtml(compact) {
     </div>`;
 }
 
+function payrollEarlyControl(year, month, half) {
+  const normallyOpen = isoDate(new Date()) >= payrollWindow(year, month, half).opens;
+  const ov = payrollOverrideFor(year, month, half);
+  const isK = canResolveIpsQaDisputes();
+  const btn = (action, label) => `<button type="button" class="payroll-early-btn" data-half="${half}" data-action="${action}" style="display:block; margin-top:4px; font-size:10px; padding:2px 8px; border:1px solid var(--teal); border-radius:999px; background:transparent; color:var(--teal); cursor:pointer; font-family:inherit; text-transform:none; letter-spacing:0; font-weight:600;">${label}</button>`;
+  if (ov) {
+    return `<span style="display:block; margin-top:4px; font-size:10px; color:var(--teal); text-transform:none; letter-spacing:0; font-weight:600;">Opened early</span>${isK && !normallyOpen ? btn('close', 'Undo') : ''}`;
+  }
+  if (!normallyOpen && isK) return btn('open', 'Open now');
+  return '';
+}
+async function togglePayrollOpenEarly(half, action) {
+  if (!canResolveIpsQaDisputes()) return;
+  const year = state.payrollPeriodYear, month = state.payrollPeriodMonth;
+  const label = `${PAYROLL_MONTH_NAMES[month - 1]} ${year} · ${half === 1 ? '1st' : '2nd'} Half`;
+  if (action === 'open') {
+    if (!confirm(`Open payroll confirmation for ${label} now, for everyone?\n(It normally opens on ${payrollOpensLabel(year, month, half)}. The due date stays the same.)`)) return;
+    const { error } = await sb.from('payroll_open_overrides').upsert({ period_year: year, period_month: month, period_half: half, opened_by: state.profile.display_name, opened_at: new Date().toISOString() }, { onConflict: 'period_year,period_month,period_half' });
+    if (error) { console.error(error); showToast(/does not exist|schema cache/i.test(error.message || '') ? 'Needs setup — run the payroll SQL file in Supabase first.' : 'Could not open it.', true); return; }
+    showToast('Payroll confirmation opened for everyone.');
+  } else {
+    if (!confirm(`Put ${label} back to its normal opening date (${payrollOpensLabel(year, month, half)})?`)) return;
+    const { error } = await sb.from('payroll_open_overrides').delete().eq('period_year', year).eq('period_month', month).eq('period_half', half);
+    if (error) { console.error(error); showToast('Could not undo it.', true); return; }
+    showToast('Back to the normal opening date.');
+  }
+  await loadPayrollConfirmations();
+  renderPayrollConfirmation();
+}
+
 function renderPayrollConfirmation() {
   const actionsEl = document.getElementById('payroll-confirmation-actions');
   const admin = isAdmin();
@@ -6592,7 +6630,7 @@ function renderPayrollConfirmation() {
 
   el.innerHTML = `
     ${payrollOverdueAlertHtml(false)}
-    <p class="faint" style="font-size:12px; margin:0 0 12px;">Confirmation opens on the <strong>5th</strong> (1st Half, please confirm by the 15th) and on the <strong>20th</strong> (2nd Half, please confirm by the 30th).</p>
+    <p class="faint" style="font-size:12px; margin:0 0 12px;">Confirmation opens on the <strong>5th</strong> (1st Half, please confirm by the 15th) and on the <strong>20th</strong> (2nd Half, please confirm by the 30th). If pay arrives earlier (like in December), Kristina can open a half early.</p>
     <div class="card" style="padding:22px;">
       <div class="payroll-scroll-wrap">
         <div class="payroll-sticky-top">
@@ -6604,8 +6642,8 @@ function renderPayrollConfirmation() {
           <div class="payroll-header-row" style="display:grid; grid-template-columns: 1.6fr 0.8fr 1.3fr 1.3fr; gap:14px; padding-bottom:8px; border-bottom:2px solid var(--line); font-size:11px; font-weight:600; letter-spacing:0.04em; text-transform:uppercase; color:var(--ink-faint);">
             <span>Agent</span>
             <span>Bank</span>
-            <span>1st Half</span>
-            <span>2nd Half</span>
+            <span>1st Half${payrollEarlyControl(year, month, 1)}</span>
+            <span>2nd Half${payrollEarlyControl(year, month, 2)}</span>
           </div>
         </div>
         <div class="payroll-table">
@@ -6636,6 +6674,7 @@ function renderPayrollConfirmation() {
 
   document.getElementById('payroll-prev').addEventListener('click', () => shiftPayrollPeriod(-1));
   document.getElementById('payroll-next').addEventListener('click', () => shiftPayrollPeriod(1));
+  document.querySelectorAll('.payroll-early-btn').forEach(b => b.addEventListener('click', () => togglePayrollOpenEarly(parseInt(b.dataset.half, 10), b.dataset.action)));
   document.querySelectorAll('.mark-received-btn').forEach(b => {
     b.addEventListener('click', () => markPayrollReceived(b.dataset.empId, parseInt(b.dataset.half, 10)));
   });
@@ -8013,10 +8052,15 @@ function startPayrollPolling() {
     updatePayrollNavBadge();
     rerender();
   });
+  subscribeRealtime('payroll_open_overrides', 'payroll_open_overrides', async () => {
+    await loadPayrollConfirmations();
+    rerender();
+  });
 }
 
 function stopPayrollPolling() {
   unsubscribeRealtime('payroll_confirmations');
+  unsubscribeRealtime('payroll_open_overrides');
 }
 
 // Live-updates OT Hours Filing via Realtime — hours logged/confirmed by
